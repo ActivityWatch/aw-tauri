@@ -101,14 +101,13 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
             message = message,
         ))
     });
-    let base_config = with_levels(base_config, aw_debug, aw_trace);
-
     // Configure output to file
     let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
 
     // Build the final dispatcher
-    base_config
-        .chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file))
+    // Sanitize before the timestamp/level formatter, rather than replacing that formatter.
+    with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
+        .chain(base_config.chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file)))
         .apply()?;
 
     log::info!("Logging initialized");
@@ -140,6 +139,21 @@ fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern
         // Rocket logs every request line, query included, at Info. The dashboard is first loaded
         // with `?token=<api key>`, so keep Rocket at Warn even when debugging (#340).
         .level_for("rocket", LevelFilter::Warn)
+        // Warn/Error diagnostics can also include the full URI (e.g. unmatched routes).
+        // Omit everything from the query delimiter onwards, including any styled URI suffix.
+        .format(|out, message, record| {
+            let target = record.target();
+            if target == "rocket" || target.starts_with("rocket::") {
+                let message = message.to_string();
+                if let Some((prefix, _)) = message.split_once('?') {
+                    out.finish(format_args!("{prefix}?[query omitted]"));
+                } else {
+                    out.finish(format_args!("{message}"));
+                }
+            } else {
+                out.finish(*message);
+            }
+        })
 }
 
 pub fn get_log_path() -> PathBuf {
@@ -235,18 +249,121 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
     fn passes(target: &str, level: log::Level, aw_debug: bool) -> bool {
+        passes_message(target, level, aw_debug, false, "ordinary diagnostic")
+    }
+
+    fn passes_message(
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+        aw_trace: bool,
+        message: &str,
+    ) -> bool {
+        captured_message(target, level, aw_debug, aw_trace, message).is_some()
+    }
+
+    fn captured_message(
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+        aw_trace: bool,
+        message: &str,
+    ) -> Option<String> {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, false)
+        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
             .chain(tx)
             .into_log();
         logger.log(
             &log::Record::builder()
                 .target(target)
                 .level(level)
-                .args(format_args!("GET /?token=s3cret:"))
+                .args(format_args!("{message}"))
                 .build(),
         );
-        rx.try_recv().is_ok()
+        rx.try_recv().ok()
+    }
+
+    #[test]
+    fn rocket_query_values_never_reach_the_log() {
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
+            for (target, level, message) in [
+                ("rocket::server", log::Level::Info, "GET /?token=s3cret:"),
+                (
+                    "rocket::server::_",
+                    log::Level::Error,
+                    "No matching routes for GET /missing?token=s3cret.",
+                ),
+                (
+                    "rocket::server::_",
+                    log::Level::Warn,
+                    "Dispatching salvaged request to catcher: GET /?token=s3cret.",
+                ),
+                (
+                    "rocket::request::request",
+                    log::Level::Warn,
+                    "Hyper/Rocket URI validity discord: /?token=s3cret",
+                ),
+            ] {
+                let captured = captured_message(target, level, aw_debug, aw_trace, message);
+                if level == log::Level::Info {
+                    assert!(captured.is_none());
+                } else {
+                    let captured = captured.expect("warnings and errors remain visible");
+                    assert!(!captured.contains("s3cret"), "token leaked: {captured}");
+                    assert!(captured.contains("?[query omitted]"));
+                }
+            }
+            assert!(passes_message(
+                "rocket::server::_",
+                log::Level::Error,
+                aw_debug,
+                aw_trace,
+                "A handler panicked."
+            ));
+            assert!(passes_message(
+                "rocket::server::_",
+                log::Level::Warn,
+                aw_debug,
+                aw_trace,
+                "Failed to write response."
+            ));
+        }
+        // The extra formatter must not silence diagnostics from other crates.
+        assert!(passes_message(
+            "aw_tauri_lib",
+            log::Level::Error,
+            false,
+            false,
+            "Could not open config? Check permissions."
+        ));
+    }
+
+    #[test]
+    fn query_redaction_preserves_the_downstream_log_format() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let output = fern::Dispatch::new()
+            .format(|out, message, record| {
+                out.finish(format_args!(
+                    "[{}][{}] {message}",
+                    record.level(),
+                    record.target()
+                ))
+            })
+            .chain(tx);
+        let (_, logger) = with_levels(fern::Dispatch::new(), true, false)
+            .chain(output)
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target("rocket::server::_")
+                .level(log::Level::Error)
+                .args(format_args!("No matching routes for GET /?token=s3cret."))
+                .build(),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().trim(),
+            "[ERROR][rocket::server::_] No matching routes for GET /?[query omitted]"
+        );
     }
 
     #[test]
