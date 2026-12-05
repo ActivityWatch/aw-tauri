@@ -105,6 +105,17 @@ struct Module {
     args: Option<Vec<String>>,
 }
 
+impl Module {
+    /// A manual start or stop supersedes a crash worker's exhausted-retry decision.
+    fn stop_after_restart_limit(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.pending_shutdown {
+            return false;
+        }
+        self.pending_shutdown = true;
+        true
+    }
+}
+
 /// Tray menu ID for the "Enable notifications" toggle.
 pub(crate) const NOTIFY_TOGGLE_ID: &str = "notify_toggle";
 
@@ -844,7 +855,7 @@ fn handle(
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
                         thread::spawn(move || {
-                            let (should_restart, restart_info) = {
+                            let (should_restart, restart_info, generation) = {
                                 let state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
@@ -861,14 +872,14 @@ fn handle(
                                     // Exponential backoff: 2^(restart_count + 1) seconds
                                     // restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
                                     let delay_secs = 2u64.pow(restart_count + 1);
-                                    (true, Some((delay_secs, restart_count, generation)))
+                                    (true, Some((delay_secs, restart_count)), generation)
                                 } else {
-                                    (false, None)
+                                    (false, None, generation)
                                 }
                             };
 
                             if should_restart {
-                                if let Some((secs, restart_count, generation)) = restart_info {
+                                if let Some((secs, restart_count)) = restart_info {
                                     let attempt = restart_count + 1;
                                     // One log line per restart attempt (max 3 total with limit case).
                                     error!(
@@ -910,8 +921,11 @@ fn handle(
                                 let mut state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
-                                if let Some(module) = state_guard.modules.get_mut(&name_clone) {
-                                    module.pending_shutdown = true;
+                                let Some(module) = state_guard.modules.get_mut(&name_clone) else {
+                                    return;
+                                };
+                                if !module.stop_after_restart_limit(generation) {
+                                    return;
                                 }
                                 show_module_warning(
                                     &event_tx_for_restart,
@@ -1648,6 +1662,41 @@ mod tests {
         assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
         assert_eq!(state.modules["aw-watcher"].restart_count, 0);
         assert!(!state.modules["aw-watcher"].pending_shutdown);
+    }
+
+    #[test]
+    fn stale_restart_limit_does_not_cancel_manual_start() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        // The crash worker snapshots its generation, then releases the manager lock.
+        let generation = state.modules["aw-watcher"].generation;
+        assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
+
+        // The old worker resumes after the fresh start request but before Started.
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(!module.stop_after_restart_limit(generation));
+        assert!(!module.pending_shutdown);
+        assert_eq!(module.restart_count, 0);
+    }
+
+    #[test]
+    fn restart_limit_does_not_warn_after_stop() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        let generation = state.modules["aw-watcher"].generation;
+        state.stop_modules();
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(!module.stop_after_restart_limit(generation));
+        assert!(module.pending_shutdown);
+    }
+
+    #[test]
+    fn restart_limit_stops_current_generation() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(module.stop_after_restart_limit(module.generation));
+        assert!(module.pending_shutdown);
     }
 
     #[test]
