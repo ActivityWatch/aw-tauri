@@ -137,8 +137,8 @@ fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern
         .level_for("aw_tauri", LevelFilter::Debug)
         .level_for("aw_tauri_lib", logging_level)
         // Rocket logs every request line, query included, at Info. The dashboard is first loaded
-        // with `?token=<api key>`, so keep Rocket at Warn even when debugging (#340).
-        .level_for("rocket", LevelFilter::Warn)
+        // with `?token=<api key>`, so cap Rocket at Warn without raising the normal Error level (#340).
+        .level_for("rocket", module_logging_level.min(LevelFilter::Warn))
         // Warn/Error diagnostics can also include the full URI (e.g. unmatched routes).
         // Omit everything from the query delimiter onwards, including any styled URI suffix.
         .format(|out, message, record| {
@@ -284,6 +284,29 @@ mod tests {
     }
 
     #[test]
+    fn rocket_filter_never_raises_the_default_level() {
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true), (true, true)] {
+            for target in ["rocket", "rocket::launch", "rocket::server::_"] {
+                for level in [
+                    log::Level::Error,
+                    log::Level::Warn,
+                    log::Level::Info,
+                    log::Level::Debug,
+                    log::Level::Trace,
+                ] {
+                    let expected = level == log::Level::Error
+                        || (level == log::Level::Warn && (aw_debug || aw_trace));
+                    assert_eq!(
+                        passes_message(target, level, aw_debug, aw_trace, "ordinary diagnostic"),
+                        expected,
+                        "{target} {level} debug={aw_debug} trace={aw_trace}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rocket_query_values_never_reach_the_log() {
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
             for (target, level, message) in [
@@ -305,10 +328,12 @@ mod tests {
                 ),
             ] {
                 let captured = captured_message(target, level, aw_debug, aw_trace, message);
-                if level == log::Level::Info {
+                if level == log::Level::Info
+                    || (level == log::Level::Warn && !aw_debug && !aw_trace)
+                {
                     assert!(captured.is_none());
                 } else {
-                    let captured = captured.expect("warnings and errors remain visible");
+                    let captured = captured.expect("enabled warnings and errors remain visible");
                     assert!(!captured.contains("s3cret"), "token leaked: {captured}");
                     assert!(captured.contains("?[query omitted]"));
                 }
@@ -320,13 +345,16 @@ mod tests {
                 aw_trace,
                 "A handler panicked."
             ));
-            assert!(passes_message(
-                "rocket::server::_",
-                log::Level::Warn,
-                aw_debug,
-                aw_trace,
-                "Failed to write response."
-            ));
+            assert_eq!(
+                passes_message(
+                    "rocket::server::_",
+                    log::Level::Warn,
+                    aw_debug,
+                    aw_trace,
+                    "Failed to write response."
+                ),
+                aw_debug || aw_trace
+            );
         }
         // The extra formatter must preserve diagnostics from other crates verbatim.
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
