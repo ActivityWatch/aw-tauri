@@ -1174,7 +1174,7 @@ async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_upd
                     .show(move |confirmed| {
                         if confirmed {
                             info!("User confirmed restart after update install.");
-                            app.restart();
+                            restart_app(app);
                         } else {
                             info!("User deferred restart after update install.");
                         }
@@ -1212,27 +1212,36 @@ struct RestartState {
 
 fn restart_with_shutdown(
     datastore: &aw_datastore::Datastore,
-    stop_modules: impl FnOnce(),
-    restart: impl FnOnce(),
+    stop_modules: impl FnOnce() + Send + 'static,
+    restart: impl FnOnce() + Send + 'static,
 ) {
-    stop_modules();
-    close_datastore(datastore);
-    restart();
+    let datastore = datastore.clone();
+    // A module warning can hold the manager lock while waiting for the UI thread
+    // to create its window. Never wait for that lock (or SQLite) on the UI thread.
+    thread::spawn(move || {
+        stop_modules();
+        close_datastore(&datastore);
+        restart();
+    });
 }
 
 #[tauri::command]
-fn restart_app(app: AppHandle, state: tauri::State<'_, RestartState>) {
-    info!("Restart requested from update progress dialog.");
+fn restart_app(app: AppHandle) {
+    info!("Restart requested after update install.");
+    let state = app.state::<RestartState>();
+    let manager = state.manager.clone();
     restart_with_shutdown(
         &state.datastore,
-        || {
-            state
-                .manager
+        move || {
+            manager
                 .lock()
                 .expect("Failed to acquire manager_state lock")
                 .stop_modules();
         },
-        || app.restart(),
+        {
+            let app = app.clone();
+            move || app.restart()
+        },
     );
 }
 
@@ -1902,24 +1911,39 @@ mod tests {
         let reader =
             aw_datastore::Datastore::open_reader(path.to_str().unwrap().to_string()).unwrap();
         assert!(reader.get_key_value("pending").is_err());
-        let stopped = std::cell::Cell::new(false);
-        let restarted = std::cell::Cell::new(false);
+        let caller = std::thread::current().id();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (restart_tx, restart_rx) = std::sync::mpsc::channel();
+        let writer = datastore.clone();
 
         super::restart_with_shutdown(
             &datastore,
-            || {
-                // Stop producers before closing their shared datastore.
-                assert!(datastore.get_key_value("pending").is_ok());
-                stopped.set(true);
+            move || {
+                // Model a manager worker waiting for the UI thread to create an alert.
+                assert_ne!(std::thread::current().id(), caller);
+                assert!(writer.get_key_value("pending").is_ok());
+                stop_tx.send(()).unwrap();
+                resume_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
             },
-            || {
-                assert!(stopped.get());
+            move || {
+                assert_ne!(std::thread::current().id(), caller);
                 assert_eq!(reader.get_key_value("pending").unwrap(), "survives restart");
-                restarted.set(true);
+                reader.close();
+                restart_tx.send(()).unwrap();
             },
         );
-        assert!(restarted.get());
-        reader.close();
+        // The UI caller must return even while shutdown is waiting for it.
+        stop_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(restart_rx.try_recv().is_err());
+        resume_tx.send(()).unwrap();
+        restart_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         remove_database_after_close(&path);
     }
 
