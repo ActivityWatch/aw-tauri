@@ -1670,6 +1670,28 @@ mod tests {
         assert!(split_args_literal_backslash("  ").unwrap().is_empty());
     }
 
+    #[test]
+    fn literal_backslash_split_migration_examples() {
+        // POSIX escapes are deliberately not interpreted on Windows.
+        assert_eq!(
+            split_args_literal_backslash(r"--name a\ b").unwrap(),
+            ["--name", r"a\", "b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--name "a b""#).unwrap(),
+            ["--name", "a b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--format '{"a": 1}' "#).unwrap(),
+            ["--format", r#"{"a": 1}"#]
+        );
+        // Adjacent quoted segments allow both quote types in the same argument.
+        assert_eq!(
+            split_args_literal_backslash(r#"'it'"'"'s "quoted"'"#).unwrap(),
+            [r#"it's "quoted""#]
+        );
+    }
+
     fn state_with_module(
         name: &str,
         restart_count: u32,

@@ -115,6 +115,25 @@ opt in.
 
 **Note:** On Linux, the default watcher is `aw-awatcher` (covers window + AFK on both X11 and Wayland) when it is installed, e.g. bundled in a self-contained deb/rpm/AppImage. If it isn't found on first run, X11 falls back to the Python `aw-watcher-afk` + `aw-watcher-window` pair, and Wayland keeps `aw-awatcher` (the Python window watcher can't see Wayland windows).
 
+### Migrating Windows argument strings
+
+Windows no longer interprets POSIX backslash escapes after TOML decoding. If an
+existing argument string uses `a\ b` for a space, change it to `"a b"`. If it
+uses `\"` for a literal double quote, put that quote inside single-quoted
+argument text instead. For example, this complete TOML setting passes JSON as
+one argument with its double quotes intact:
+
+```toml
+[module_args]
+my-module = '''--format '{"a": 1}' '''
+```
+
+Adjacent quoted segments form one argument, so both quote types can be included:
+argument text `'it'"'"'s "quoted"'` produces `it's "quoted"`. Backslashes remain
+literal even inside quotes. Configs that doubled backslashes to work around the
+old splitter should remove the extra backslashes (except those required by TOML
+basic-string escaping). macOS and Linux keep their existing POSIX shell rules.
+
 ## Logging
 
 Logs are written to:
