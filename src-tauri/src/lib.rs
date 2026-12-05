@@ -1205,10 +1205,35 @@ fn updates_disabled_via_env() -> bool {
         .unwrap_or(false)
 }
 
+struct RestartState {
+    manager: std::sync::Arc<Mutex<manager::ManagerState>>,
+    datastore: aw_datastore::Datastore,
+}
+
+fn restart_with_shutdown(
+    datastore: &aw_datastore::Datastore,
+    stop_modules: impl FnOnce(),
+    restart: impl FnOnce(),
+) {
+    stop_modules();
+    close_datastore(datastore);
+    restart();
+}
+
 #[tauri::command]
-fn restart_app(app: AppHandle) {
+fn restart_app(app: AppHandle, state: tauri::State<'_, RestartState>) {
     info!("Restart requested from update progress dialog.");
-    app.restart();
+    restart_with_shutdown(
+        &state.datastore,
+        || {
+            state
+                .manager
+                .lock()
+                .expect("Failed to acquire manager_state lock")
+                .stop_modules();
+        },
+        || app.restart(),
+    );
 }
 
 #[tauri::command]
@@ -1454,6 +1479,10 @@ pub fn run() {
                     server_port,
                     notify_enabled,
                 );
+                app.manage(RestartState {
+                    manager: manager_state.clone(),
+                    datastore: notify_datastore.clone(),
+                });
 
                 // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
                 // Nothing else would end the app then, so stop the modules and exit with it.
@@ -1853,6 +1882,44 @@ mod tests {
         // A settings helper must not close the shared server worker.
         assert!(server.get_buckets().is_ok());
         server.close();
+        remove_database_after_close(&path);
+    }
+
+    #[test]
+    fn restart_flushes_pending_writes_before_restarting() {
+        let path = std::env::temp_dir().join(format!(
+            "aw-tauri-restart-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let datastore = aw_datastore::Datastore::new(path.to_str().unwrap().to_string(), false);
+        datastore
+            .set_key_value("pending", "survives restart")
+            .unwrap();
+        let reader =
+            aw_datastore::Datastore::open_reader(path.to_str().unwrap().to_string()).unwrap();
+        assert!(reader.get_key_value("pending").is_err());
+        let stopped = std::cell::Cell::new(false);
+        let restarted = std::cell::Cell::new(false);
+
+        super::restart_with_shutdown(
+            &datastore,
+            || {
+                // Stop producers before closing their shared datastore.
+                assert!(datastore.get_key_value("pending").is_ok());
+                stopped.set(true);
+            },
+            || {
+                assert!(stopped.get());
+                assert_eq!(reader.get_key_value("pending").unwrap(), "survives restart");
+                restarted.set(true);
+            },
+        );
+        assert!(restarted.get());
+        reader.close();
         remove_database_after_close(&path);
     }
 
