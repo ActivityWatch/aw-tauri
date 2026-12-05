@@ -9,7 +9,14 @@ const MAX_ROTATED_LOGS: usize = 5; // Keep last 5 rotated logs
 
 /// Rotate log file if it exceeds MAX_LOG_SIZE
 pub fn rotate_log_if_needed() -> Result<(), std::io::Error> {
-    rotate_if_larger_than(&get_log_path(), MAX_LOG_SIZE)
+    rotate_if_larger_than(&try_log_path()?, MAX_LOG_SIZE)
+}
+
+/// Log file path, or an I/O error when its directory cannot be created, so
+/// startup can continue without a log file.
+fn try_log_path() -> Result<PathBuf, std::io::Error> {
+    crate::dirs::try_get_log_path()
+        .map_err(|()| std::io::Error::other("log directory is unavailable"))
 }
 
 fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::Error> {
@@ -79,7 +86,7 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
     let aw_trace = std::env::var("AW_TRACE").is_ok();
     let aw_debug = std::env::var("AW_DEBUG").is_ok();
 
-    let log_path = get_log_path();
+    let log_path = try_log_path()?;
     let log_dir = log_path.parent().expect("Failed to get log dir");
     std::fs::create_dir_all(log_dir)?;
 

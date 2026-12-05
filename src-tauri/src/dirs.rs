@@ -97,6 +97,18 @@ pub fn get_log_dir() -> Result<PathBuf, ()> {
     log_dir_in(&appname())
 }
 
+/// Create the log dir. A failure (read-only home, a root-owned cache dir left
+/// by a past `sudo`, `XDG_CACHE_HOME` pointing at a file) is an error, not a
+/// panic: this runs before the startup handlers are installed, and the app can
+/// run without a log file.
+#[cfg(not(target_os = "android"))]
+fn create_log_dir(dir: PathBuf) -> Result<PathBuf, ()> {
+    fs::create_dir_all(&dir).map_err(|e| {
+        eprintln!("Unable to create log dir {}: {e}", dir.display());
+    })?;
+    Ok(dir)
+}
+
 #[cfg(target_os = "linux")]
 fn log_dir_in(appname: &str) -> Result<PathBuf, ()> {
     // Linux uses cache dir for logs
@@ -105,8 +117,7 @@ fn log_dir_in(appname: &str) -> Result<PathBuf, ()> {
         .join(appname)
         .join("aw-tauri")
         .join("log");
-    fs::create_dir_all(&dir).expect("Unable to create log dir");
-    Ok(dir)
+    create_log_dir(dir)
 }
 
 #[cfg(target_os = "windows")]
@@ -117,8 +128,7 @@ fn log_dir_in(appname: &str) -> Result<PathBuf, ()> {
         .join(appname)
         .join("Logs")
         .join("aw-tauri");
-    fs::create_dir_all(&dir).expect("Unable to create log dir");
-    Ok(dir)
+    create_log_dir(dir)
 }
 
 #[cfg(all(
@@ -134,8 +144,7 @@ fn log_dir_in(appname: &str) -> Result<PathBuf, ()> {
         .join("Logs")
         .join(appname)
         .join("aw-tauri");
-    fs::create_dir_all(&dir).expect("Unable to create log dir");
-    Ok(dir)
+    create_log_dir(dir)
 }
 
 #[cfg(target_os = "android")]
@@ -150,9 +159,13 @@ pub fn get_config_path() -> PathBuf {
 }
 
 pub fn get_log_path() -> PathBuf {
-    get_log_dir()
-        .expect("Failed to get log dir")
-        .join("aw-tauri.log")
+    try_get_log_path().expect("Failed to get log dir")
+}
+
+/// Like [`get_log_path`], but an unusable log dir is an `Err` for the startup
+/// path to handle instead of a panic.
+pub fn try_get_log_path() -> Result<PathBuf, ()> {
+    Ok(get_log_dir()?.join("aw-tauri.log"))
 }
 
 #[cfg(target_os = "linux")]
@@ -486,6 +499,20 @@ mod tests {
         assert_eq!(config_root.join(&app).join(MODULE), config.join("aw-tauri"));
         assert_eq!(data_root.join(&app).join(MODULE), data.join("aw-tauri"));
         assert_eq!(log_dir_in(&app).unwrap(), log);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn unwritable_log_dir_is_an_error_not_a_panic() {
+        let scratch = scratch_dir("log-dir-unwritable");
+        let blocker = scratch.join("not-a-dir");
+        fs::write(&blocker, "file in the way").unwrap();
+
+        let result = std::panic::catch_unwind(|| create_log_dir(blocker.join("log")));
+
+        assert!(result.is_ok(), "create_log_dir panicked");
+        assert!(result.unwrap().is_err());
+        let _ = fs::remove_dir_all(&scratch);
     }
 
     /// Fresh, empty scratch dir for building fake install trees.
