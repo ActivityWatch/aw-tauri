@@ -328,14 +328,19 @@ mod tests {
                 "Failed to write response."
             ));
         }
-        // The extra formatter must not silence diagnostics from other crates.
-        assert!(passes_message(
-            "aw_tauri_lib",
-            log::Level::Error,
-            false,
-            false,
-            "Could not open config? Check permissions."
-        ));
+        // The extra formatter must preserve diagnostics from other crates verbatim.
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
+            let message = "Could not open config? Check permissions.";
+            let captured = captured_message(
+                "aw_tauri_lib",
+                log::Level::Error,
+                aw_debug,
+                aw_trace,
+                message,
+            )
+            .expect("application diagnostics remain visible");
+            assert_eq!(captured.trim_end_matches('\n'), message);
+        }
     }
 
     #[test]
