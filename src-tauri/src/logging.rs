@@ -42,7 +42,6 @@ fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::
     Ok(())
 }
 
-/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS
 /// Only names produced by `rotate_if_larger_than` (`<log_name>.<%Y-%m-%d_%H-%M-%S>.log`)
 /// count as rotated logs, so files a user saves next to them are never deleted.
 fn is_rotated_log_name(file_name: &str, log_name: &str) -> bool {
@@ -55,6 +54,7 @@ fn is_rotated_log_name(file_name: &str, log_name: &str) -> bool {
         })
 }
 
+/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS.
 fn cleanup_old_logs(log_dir: &std::path::Path, log_name: &str) -> Result<(), std::io::Error> {
     let mut rotated_logs: Vec<_> = fs::read_dir(log_dir)?
         .filter_map(|entry| entry.ok())
@@ -253,14 +253,23 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let keep = dir.join("aw-tauri.bugreport.log");
         fs::write(&keep, "user saved").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        for i in 0..=MAX_ROTATED_LOGS {
-            fs::write(
-                dir.join(format!("aw-tauri.2026-01-0{}_00-00-00.log", i + 1)),
-                "x",
-            )
+        let oldest =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&keep)
+            .unwrap()
+            .set_modified(oldest)
             .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        for i in 0..=MAX_ROTATED_LOGS {
+            let path = dir.join(format!("aw-tauri.2026-01-0{}_00-00-00.log", i + 1));
+            fs::write(&path, "x").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(oldest + std::time::Duration::from_secs((i as u64 + 1) * 10))
+                .unwrap();
         }
 
         cleanup_old_logs(&dir, "aw-tauri").unwrap();
