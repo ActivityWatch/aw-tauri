@@ -9,7 +9,13 @@ const MAX_ROTATED_LOGS: usize = 5; // Keep last 5 rotated logs
 
 /// Rotate log file if it exceeds MAX_LOG_SIZE
 pub fn rotate_log_if_needed() -> Result<(), std::io::Error> {
-    rotate_if_larger_than(&get_log_path(), MAX_LOG_SIZE)
+    rotate_if_larger_than(&get_log_path()?, MAX_LOG_SIZE)
+}
+
+/// Log file path, or an I/O error when its directory cannot be created, so
+/// startup and tray actions can continue without a log file.
+pub fn get_log_path() -> Result<PathBuf, std::io::Error> {
+    crate::dirs::get_log_path().map_err(|()| std::io::Error::other("log directory is unavailable"))
 }
 
 fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::Error> {
@@ -79,7 +85,7 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
     let aw_trace = std::env::var("AW_TRACE").is_ok();
     let aw_debug = std::env::var("AW_DEBUG").is_ok();
 
-    let log_path = get_log_path();
+    let log_path = get_log_path()?;
     let log_dir = log_path.parent().expect("Failed to get log dir");
     std::fs::create_dir_all(log_dir)?;
 
@@ -132,10 +138,6 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
 
     log::info!("Logging initialized");
     Ok(())
-}
-
-pub fn get_log_path() -> PathBuf {
-    crate::dirs::get_log_path()
 }
 
 /// Log file that rotates itself once it passes `max_size`.
@@ -200,6 +202,36 @@ impl Write for RotatingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unavailable_log_path_does_not_panic() {
+        const CHILD: &str = "AW_TAURI_TEST_UNAVAILABLE_LOG_PATH";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(rotate_log_if_needed().is_err());
+            assert!(setup_logging().is_err());
+            assert!(get_log_path().is_err());
+            return;
+        }
+
+        // Isolate XDG_CACHE_HOME in a child so parallel tests keep their own paths.
+        let dir = std::env::temp_dir().join(format!("aw-tauri-log-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"file in the way").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::unavailable_log_path_does_not_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CACHE_HOME", &blocker)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "unavailable log path panicked in child");
+    }
 
     #[test]
     fn rotating_file_rotates_once_past_max_size() {
