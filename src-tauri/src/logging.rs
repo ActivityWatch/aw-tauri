@@ -91,6 +91,32 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
         .debug(Color::Blue)
         .trace(Color::BrightBlue);
 
+    // Base configuration
+    let base_config = fern::Dispatch::new().format(move |out, message, record| {
+        out.finish(format_args!(
+            "[{timestamp}][{level}][{target}] {message}",
+            timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            level = colors.color(record.level()),
+            target = record.target(),
+            message = message,
+        ))
+    });
+    let base_config = with_levels(base_config, aw_debug, aw_trace);
+
+    // Configure output to file
+    let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
+
+    // Build the final dispatcher
+    base_config
+        .chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file))
+        .apply()?;
+
+    log::info!("Logging initialized");
+    Ok(())
+}
+
+/// Level filters: our own code at the configured level, other crates quieter.
+fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern::Dispatch {
     // Determine log levels based on environment variables
     let logging_level = if aw_trace {
         LevelFilter::Trace
@@ -106,32 +132,14 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
         LevelFilter::Error
     };
 
-    // Base configuration
-    let base_config = fern::Dispatch::new()
-        .format(move |out, message, record| {
-            out.finish(format_args!(
-                "[{timestamp}][{level}][{target}] {message}",
-                timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                level = colors.color(record.level()),
-                target = record.target(),
-                message = message,
-            ))
-        })
+    dispatch
         .level(module_logging_level) // Default level based on environment variables
         // Set specific log levels for modules - only show our own code
         .level_for("aw_tauri", LevelFilter::Debug)
-        .level_for("aw_tauri_lib", logging_level);
-
-    // Configure output to file
-    let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
-
-    // Build the final dispatcher
-    base_config
-        .chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file))
-        .apply()?;
-
-    log::info!("Logging initialized");
-    Ok(())
+        .level_for("aw_tauri_lib", logging_level)
+        // Rocket logs every request line, query included, at Info. The dashboard is first loaded
+        // with `?token=<api key>`, so keep Rocket at Warn even when debugging (#340).
+        .level_for("rocket", LevelFilter::Warn)
 }
 
 pub fn get_log_path() -> PathBuf {
@@ -225,5 +233,30 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"after");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+    fn passes(target: &str, level: log::Level, aw_debug: bool) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, false)
+            .chain(tx)
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target(target)
+                .level(level)
+                .args(format_args!("GET /?token=s3cret:"))
+                .build(),
+        );
+        rx.try_recv().is_ok()
+    }
+
+    #[test]
+    fn debug_logging_keeps_rocket_request_lines_with_the_token_out() {
+        // Rocket logs each request line, query included, at Info; the dashboard is first
+        // loaded with `?token=<api key>`.
+        assert!(!passes("rocket::server", log::Level::Info, false));
+        assert!(!passes("rocket::server", log::Level::Info, true));
+        assert!(passes("rocket::server", log::Level::Warn, true));
+        assert!(passes("aw_tauri_lib", log::Level::Debug, true));
+        assert!(passes("aw_server::endpoints", log::Level::Info, true));
     }
 }
