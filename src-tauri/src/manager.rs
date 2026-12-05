@@ -188,7 +188,11 @@ impl ManagerState {
             module.pid = Some(pid);
             module.started_at = Some(Instant::now());
             module.args = args;
-            module.pending_shutdown = false;
+            // Quit or Stop may have arrived after the spawn request but before this
+            // Started message. Now that we have its pid, finish that pending stop.
+            if module.pending_shutdown {
+                self.stop_module(name);
+            }
         } else {
             warn!("Started unknown module {name}, not in discovered set");
         }
@@ -225,6 +229,9 @@ impl ManagerState {
         if !self.is_module_running(name) {
             if let Some(module) = self.modules.get_mut(name) {
                 module.generation += 1;
+                // Clear a previous stop at the request, not at the async Started message:
+                // a stop issued while the spawn is in flight must remain in effect.
+                module.pending_shutdown = false;
                 // Fall back to the last known (or configured) args for this module, so manual
                 // tray restarts and post-crash restarts don't silently drop them (#131).
                 let effective_args = args.cloned().or_else(|| module.args.clone());
@@ -821,7 +828,7 @@ fn handle(
                     let was_recovery = state_guard
                         .modules
                         .get(&name)
-                        .is_some_and(|m| m.restart_count > 0);
+                        .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
                     state_guard.started_module(&name, pid, args);
                     if was_recovery {
                         // Module came back after a crash — update the open alert window in place.
@@ -1637,8 +1644,10 @@ mod tests {
     fn manual_start_resets_restart_count() {
         let mut state = state_with_module("aw-watcher", 3, None);
         state.stopped_module("aw-watcher", 1234);
+        state.stop_module("aw-watcher");
         assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
         assert_eq!(state.modules["aw-watcher"].restart_count, 0);
+        assert!(!state.modules["aw-watcher"].pending_shutdown);
     }
 
     #[test]
@@ -1680,6 +1689,32 @@ mod tests {
             state.modules["aw-watcher"].pending_shutdown,
             "a module in crash backoff must not restart after quit"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_modules_terminates_late_started_module() {
+        let mut state = state_with_module("aw-watcher", 2, None);
+        state.modules.get_mut("aw-watcher").unwrap().pid = None;
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+
+        // The spawn happened, but its Started message is still queued when Quit runs.
+        state.stop_modules();
+        state.started_module("aw-watcher", child.id(), None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.is_some(), "late-started module survived shutdown");
+        assert!(state.modules["aw-watcher"].pending_shutdown);
     }
 
     #[test]
