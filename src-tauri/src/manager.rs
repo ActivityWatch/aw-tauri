@@ -254,14 +254,12 @@ impl ManagerState {
             }
         }
     }
+    /// Stops every module, including pid-less ones: a module waiting out its crash-restart
+    /// backoff has no pid, and `stop_module` must mark it so the backoff thread doesn't
+    /// respawn it during shutdown. Only modules with a pid get a SIGTERM.
     pub fn stop_modules(&mut self) {
-        let running: Vec<String> = self
-            .modules
-            .iter()
-            .filter(|(_, module)| module.pid.is_some())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in running {
+        let names: Vec<String> = self.modules.keys().cloned().collect();
+        for name in names {
             self.stop_module(&name);
         }
     }
@@ -1668,6 +1666,19 @@ mod tests {
         assert_eq!(
             autostart_names(&["aw-awatcher"], false, true),
             ["aw-awatcher"]
+        );
+    }
+
+    #[test]
+    fn stop_modules_marks_pidless_module_in_backoff() {
+        // A crashed module waiting out its restart backoff has no pid. Quit must still
+        // mark it, or the backoff thread wakes and respawns it during shutdown.
+        let mut state = state_with_module("aw-watcher", 2, None);
+        state.modules.get_mut("aw-watcher").unwrap().pid = None;
+        state.stop_modules();
+        assert!(
+            state.modules["aw-watcher"].pending_shutdown,
+            "a module in crash backoff must not restart after quit"
         );
     }
 
