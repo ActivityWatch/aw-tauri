@@ -569,7 +569,7 @@ fn update_prompt_body(version: &str, notes: Option<&str>) -> String {
 /// the BSDs, mirroring rfd's own target list) also hands the description to
 /// `gtk_message_dialog_format_secondary_text` as a printf format string, so every `%` must
 /// be doubled to display literally.
-fn dialog_text(text: String) -> String {
+pub(crate) fn dialog_text(text: String) -> String {
     let text = text.replace('\0', "");
     if cfg!(any(
         target_os = "linux",
@@ -1332,7 +1332,7 @@ pub fn run() {
                             // before, killed the process before the dialog ever appeared.
                             error!("{message}");
                             app.dialog()
-                                .message(message)
+                                .message(dialog_text(message))
                                 .kind(MessageDialogKind::Error)
                                 .title("Error")
                                 .show(|_| std::process::exit(1));
@@ -1390,7 +1390,7 @@ pub fn run() {
                                 Err(error) => {
                                     warn!("Cannot save download: {error}");
                                     webview.app_handle().dialog()
-                                        .message(format!("Cannot save export to Downloads: {error}"))
+                                        .message(dialog_text(format!("Cannot save export to Downloads: {error}")))
                                         .kind(MessageDialogKind::Error)
                                         .title("Export failed")
                                         .show(|_| {});

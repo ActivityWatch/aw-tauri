@@ -88,10 +88,14 @@ impl Destinations {
 ///
 /// Only a native `success=true` completion that names its path counts: file
 /// existence is not proof (a failed transfer can leave a partial file), and
-/// some backends (macOS) report no path, so they get no confirmation.
+/// some backends (macOS) report no path, so they get no confirmation. The filename is
+/// chosen by the page, so the text is made safe for the native dialog.
 pub fn saved_message(success: bool, path: Option<&Path>) -> Option<String> {
     let path = path.filter(|_| success)?;
-    Some(format!("Export saved to:\n\n{}", path.display()))
+    Some(crate::dialog_text(format!(
+        "Export saved to:\n\n{}",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
@@ -106,6 +110,20 @@ mod tests {
         assert_eq!(saved_message(true, None), None);
         assert_eq!(saved_message(false, Some(path)), None);
         assert_eq!(saved_message(false, None), None);
+    }
+
+    #[test]
+    fn saved_message_escapes_printf_directives_in_the_filename() {
+        // The filename comes from the page (e.g. a bucket id in aw-webui's export name),
+        // and rfd's GTK3 backend uses the dialog text as a printf format string.
+        let path = Path::new("/home/u/Downloads/aw-bucket-export-x%s%n.json");
+        let message = saved_message(true, Some(path)).unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(message.contains("x%%s%%n.json"), "{message}");
+            assert!(!message.replace("%%", "").contains('%'), "{message}");
+        } else {
+            assert!(message.contains("x%s%n.json"), "{message}");
+        }
     }
 
     #[test]
