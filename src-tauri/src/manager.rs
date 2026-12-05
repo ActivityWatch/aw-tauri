@@ -639,13 +639,55 @@ fn spawn_watchdog(parent: u32) -> std::io::Result<std::process::Child> {
         .spawn()
 }
 
-// Splits a configured args string, warning (and falling back to no args) on malformed shell
-// quoting instead of silently dropping the args without a diagnostic.
+// Splits a configured args string, warning (and falling back to no args) on malformed
+// quoting instead of silently dropping the args without a diagnostic. On Windows a backslash
+// is a path separator, not an escape, so POSIX splitting would turn `C:\Users\me` into
+// `C:Usersme` (#343).
 fn split_module_args(module_name: &str, args_str: &str) -> Vec<String> {
-    shell_words::split(args_str).unwrap_or_else(|e| {
+    let parsed = if cfg!(windows) {
+        split_args_literal_backslash(args_str)
+    } else {
+        shell_words::split(args_str).map_err(|e| e.to_string())
+    };
+    parsed.unwrap_or_else(|e| {
         warn!("Failed to parse args for module {module_name} ({args_str:?}): {e}");
         Vec::new()
     })
+}
+
+// Splits on whitespace, honouring single and double quotes, with backslashes kept literally.
+fn split_args_literal_backslash(args_str: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quote: Option<char> = None;
+    for c in args_str.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_arg = true;
+            }
+            None if c.is_whitespace() => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            None => {
+                current.push(c);
+                in_arg = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("missing closing quote".to_string());
+    }
+    if in_arg {
+        args.push(current);
+    }
+    Ok(args)
 }
 
 // Builds the baseline args used whenever a module is started without explicit args (manual
@@ -1603,6 +1645,52 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_backslash_split_keeps_windows_paths() {
+        assert_eq!(
+            split_args_literal_backslash(r"--dir C:\Users\me\x").unwrap(),
+            vec!["--dir".to_string(), r"C:\Users\me\x".to_string()]
+        );
+    }
+
+    #[test]
+    fn literal_backslash_split_honours_quotes() {
+        assert_eq!(
+            split_args_literal_backslash(r#"--dir "C:\Program Files\aw" --name 'a b' """#).unwrap(),
+            vec![
+                "--dir".to_string(),
+                r"C:\Program Files\aw".to_string(),
+                "--name".to_string(),
+                "a b".to_string(),
+                String::new(),
+            ]
+        );
+        assert!(split_args_literal_backslash(r#"--dir "C:\x"#).is_err());
+        assert!(split_args_literal_backslash("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn literal_backslash_split_migration_examples() {
+        // POSIX escapes are deliberately not interpreted on Windows.
+        assert_eq!(
+            split_args_literal_backslash(r"--name a\ b").unwrap(),
+            ["--name", r"a\", "b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--name "a b""#).unwrap(),
+            ["--name", "a b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--format '{"a": 1}' "#).unwrap(),
+            ["--format", r#"{"a": 1}"#]
+        );
+        // Adjacent quoted segments allow both quote types in the same argument.
+        assert_eq!(
+            split_args_literal_backslash(r#"'it'"'"'s "quoted"'"#).unwrap(),
+            [r#"it's "quoted""#]
+        );
+    }
 
     fn state_with_module(
         name: &str,
