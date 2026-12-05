@@ -158,13 +158,8 @@ pub fn get_config_path() -> PathBuf {
         .join("config.toml")
 }
 
-pub fn get_log_path() -> PathBuf {
-    try_get_log_path().expect("Failed to get log dir")
-}
-
-/// Like [`get_log_path`], but an unusable log dir is an `Err` for the startup
-/// path to handle instead of a panic.
-pub fn try_get_log_path() -> Result<PathBuf, ()> {
+/// An unusable log dir is an `Err`, both at startup and from tray actions.
+pub fn get_log_path() -> Result<PathBuf, ()> {
     Ok(get_log_dir()?.join("aw-tauri.log"))
 }
 
@@ -424,7 +419,7 @@ mod tests {
         #[cfg(not(target_os = "android"))]
         {
             let config_path = get_config_path();
-            let log_path = get_log_path();
+            let log_path = get_log_path().unwrap();
 
             // The parent directories should exist after calling the functions
             assert!(config_path.parent().unwrap().exists());
