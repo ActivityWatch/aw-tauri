@@ -56,6 +56,7 @@ enum ModuleMessage {
         name: String,
         pid: u32,
         args: Option<Vec<String>>,
+        generation: u64,
     },
     Stopped {
         name: String,
@@ -257,9 +258,24 @@ impl ManagerState {
         let _ = self.tx.send(ModuleMessage::Refresh {});
     }
 
-    fn started_module(&mut self, name: &str, pid: u32, args: Option<Vec<String>>) {
+    fn started_module(
+        &mut self,
+        name: &str,
+        pid: u32,
+        args: Option<Vec<String>>,
+        generation: u64,
+    ) -> bool {
         info!("Started module: {name}");
         if let Some(module) = self.modules.get_mut(name) {
+            if module.generation != generation {
+                // A replaced aw-notify run can still spawn its generic fallback. Do not
+                // let it overwrite the replacement, but do stop the otherwise orphaned child.
+                debug!("Stopping stale start of {name} (generation {generation})");
+                if let Err(e) = send_sigterm(pid) {
+                    error!("Failed to send SIGTERM to stale module {name}: {e}");
+                }
+                return false;
+            }
             module.run_state = Some(true);
             module.pid = Some(pid);
             module.starting = false;
@@ -277,8 +293,10 @@ impl ManagerState {
             }
         } else {
             warn!("Started unknown module {name}, not in discovered set");
+            return false;
         }
         debug!("Modules: {:?}", self.modules);
+        true
     }
     /// Records that process `pid` of module `name` exited. Returns `false` when the exit is
     /// stale (not the tracked process), in which case the caller must not treat it as a crash.
@@ -1066,14 +1084,19 @@ fn handle(
         let snapshot = {
             let mut state_guard = state.lock().expect("Failed to acquire manager_state lock");
             match msg {
-                ModuleMessage::Started { name, pid, args } => {
+                ModuleMessage::Started {
+                    name,
+                    pid,
+                    args,
+                    generation,
+                } => {
                     // Capture whether this start follows a crash restart before clearing state.
                     let was_recovery = state_guard
                         .modules
                         .get(&name)
                         .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
-                    state_guard.started_module(&name, pid, args);
-                    if was_recovery {
+                    let current = state_guard.started_module(&name, pid, args, generation);
+                    if current && was_recovery {
                         // Module came back after a crash — update the open alert window in place.
                         show_module_recovered(&event_tx, &name);
                     }
@@ -1298,6 +1321,7 @@ fn start_generic_module_thread(
             name: name.to_string(),
             pid: child_pid,
             args: custom_args,
+            generation,
         })
         .expect("Failed to send Module Started message");
 
@@ -1430,6 +1454,7 @@ fn start_notify_module_thread(
             name: name.to_string(),
             pid: child_pid,
             args: custom_args.clone(),
+            generation,
         })
         .expect("Failed to send module started message");
 
@@ -2057,7 +2082,12 @@ mod tests {
 
         // The spawn happened, but its Started message is still queued when Quit runs.
         state.stop_modules();
-        state.started_module("aw-watcher", child.id(), None);
+        state.started_module(
+            "aw-watcher",
+            child.id(),
+            None,
+            state.modules["aw-watcher"].generation,
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -2102,7 +2132,12 @@ mod tests {
                 .spawn()
                 .expect("spawn sleep"),
         );
-        s.started_module("aw-watcher", child.0.id(), None); // the in-flight Started arrives
+        s.started_module(
+            "aw-watcher",
+            child.0.id(),
+            None,
+            s.modules["aw-watcher"].generation,
+        ); // the in-flight Started arrives
         assert!(
             s.modules["aw-watcher"].pending_shutdown,
             "a stop requested before Started was handled must stick"
@@ -2156,7 +2191,12 @@ mod tests {
             !s.modules["aw-watcher"].pending_shutdown,
             "the later start must supersede the stop"
         );
-        s.started_module("aw-watcher", 999_999_999, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_999,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert!(!s.modules["aw-watcher"].pending_shutdown);
         assert_eq!(s.modules["aw-watcher"].run_state, Some(true));
     }
@@ -2174,7 +2214,12 @@ mod tests {
         }
         s.start_module("aw-watcher", None);
         s.stop_module("aw-watcher");
-        s.started_module("aw-watcher", 999_999_991, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_991,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert!(s.modules["aw-watcher"].pending_shutdown);
         let before = s.modules["aw-watcher"].generation;
         s.start_module("aw-watcher", None);
@@ -2204,7 +2249,12 @@ mod tests {
             m.pid = None;
         }
         s.start_module("aw-watcher", None);
-        s.started_module("aw-watcher", 999_999_991, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_991,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert_eq!(s.handle_system_click("aw-watcher"), Some(false));
         assert!(s.modules["aw-watcher"].pending_shutdown);
         assert_eq!(
@@ -2224,7 +2274,12 @@ mod tests {
     fn third_tray_click_stops_the_replacement_even_while_it_is_starting() {
         for old_exited in [false, true] {
             let mut s = state_with_module("aw-watcher", 0, None);
-            s.started_module("aw-watcher", 999_999_991, None);
+            s.started_module(
+                "aw-watcher",
+                999_999_991,
+                None,
+                s.modules["aw-watcher"].generation,
+            );
             assert_eq!(s.handle_system_click("aw-watcher"), Some(false));
             assert_eq!(s.handle_system_click("aw-watcher"), Some(true));
             if old_exited {
@@ -2237,7 +2292,12 @@ mod tests {
             assert!(!s.modules["aw-watcher"].restart_after_exit);
             if old_exited {
                 // The replacement reports Started after the off click. It must still stop.
-                s.started_module("aw-watcher", 999_999_992, None);
+                s.started_module(
+                    "aw-watcher",
+                    999_999_992,
+                    None,
+                    s.modules["aw-watcher"].generation,
+                );
                 assert!(s.modules["aw-watcher"].pending_shutdown);
                 assert!(s.stopped_module("aw-watcher", 999_999_992));
             } else {
@@ -2256,7 +2316,12 @@ mod tests {
         // otherwise it reads "off" while a click on it (the same requested state) stops the
         // replacement and saves the watcher as disabled for the next launch.
         let mut s = state_with_module("aw-watcher", 0, None);
-        s.started_module("aw-watcher", 999_999_991, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_991,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert_eq!(s.handle_system_click("aw-watcher"), Some(false));
         assert_eq!(s.handle_system_click("aw-watcher"), Some(true));
         assert!(s.stopped_module("aw-watcher", 999_999_991));
@@ -2302,7 +2367,12 @@ mod tests {
         assert_eq!(s.handle_system_click("aw-watcher"), Some(true));
         assert!(!s.modules["aw-watcher"].pending_shutdown);
         assert_eq!(s.modules["aw-watcher"].generation, generation);
-        s.started_module("aw-watcher", 999_999_991, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_991,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert!(!s.modules["aw-watcher"].pending_shutdown);
     }
 
@@ -2318,7 +2388,12 @@ mod tests {
         }
         s.start_module("aw-watcher", None);
         s.stop_module("aw-watcher");
-        s.started_module("aw-watcher", 999_999_991, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_991,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         s.start_module("aw-watcher", None);
         s.stop_module("aw-watcher");
         assert!(!s.modules["aw-watcher"].restart_after_exit);
@@ -2432,8 +2507,57 @@ mod tests {
             s.modules["aw-watcher"].generation, 2,
             "the second start must not request another spawn"
         );
-        s.started_module("aw-watcher", 999_999_999, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_999,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert!(!s.modules["aw-watcher"].starting);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_notify_fallback_is_terminated_without_changing_the_replacement() {
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        for replacement_started in [false, true] {
+            let mut s = state_with_module("aw-notify", 0, None);
+            let old_generation = s.modules["aw-notify"].generation;
+            // The old --output-only child exited; off/on has requested a new run
+            // while the old generic fallback was still spawning.
+            {
+                let m = s.modules.get_mut("aw-notify").unwrap();
+                m.generation = old_generation + 1;
+                m.run_state = Some(replacement_started);
+                m.pid = replacement_started.then_some(999_999_992);
+                m.starting = !replacement_started;
+                m.start_coalesced = !replacement_started;
+                m.args = Some(vec!["--replacement".into()]);
+            }
+            let before = format!("{:?}", s.modules["aw-notify"]);
+            let mut stale = KillOnDrop(Command::new("sleep").arg("30").spawn().unwrap());
+            assert!(!s.started_module(
+                "aw-notify",
+                stale.0.id(),
+                Some(vec!["--old".into()]),
+                old_generation
+            ));
+            assert_eq!(
+                format!("{:?}", s.modules["aw-notify"]),
+                before,
+                "a stale Started must not overwrite the replacement or its in-flight flags"
+            );
+            assert!(
+                wait_with_timeout(&mut stale.0).is_some(),
+                "ignoring stale state must also terminate the otherwise orphaned child"
+            );
+        }
     }
 
     #[test]
@@ -2441,7 +2565,12 @@ mod tests {
         let mut s = state_with_module("aw-notify", 0, None);
         // The --output-only child was reported Started, then reaped with exit 2.
         // Its generic fallback fails to spawn, so there will be no Stopped message.
-        s.started_module("aw-notify", 999_999_991, None);
+        s.started_module(
+            "aw-notify",
+            999_999_991,
+            None,
+            s.modules["aw-notify"].generation,
+        );
         let generation = s.modules["aw-notify"].generation;
         s.spawn_failed("aw-notify", generation);
         let m = &s.modules["aw-notify"];
@@ -2590,7 +2719,12 @@ mod tests {
             m.pending_shutdown = true; // left stopped after the restart limit
         }
         assert_eq!(s.handle_system_click("aw-watcher"), Some(true));
-        s.started_module("aw-watcher", 999_999_999, None);
+        s.started_module(
+            "aw-watcher",
+            999_999_999,
+            None,
+            s.modules["aw-watcher"].generation,
+        );
         assert!(!s.modules["aw-watcher"].pending_shutdown);
         assert_eq!(s.modules["aw-watcher"].run_state, Some(true));
     }
