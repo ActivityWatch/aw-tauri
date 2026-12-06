@@ -29,6 +29,7 @@ mod logging;
 mod manager;
 mod mini;
 mod module_alert_ui;
+mod port_fallback;
 mod profile;
 mod release_version;
 mod server_error;
@@ -1107,20 +1108,18 @@ fn run_daemon() {
         .port
         .unwrap_or(if testing { 5666 } else { config.port });
 
-    match is_port_available(port) {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("{}", server_error::StartupError::port_conflict(port));
+    let port = match port_fallback::resolve_for_startup(port, cli_args.port.is_some() || testing) {
+        Ok(resolved) => {
+            if let Some(notice) = &resolved.notice {
+                eprintln!("{notice}");
+            }
+            resolved.port
+        }
+        Err(failure) => {
+            eprintln!("{failure}");
             std::process::exit(1);
         }
-        Err(error) => {
-            eprintln!(
-                "{}",
-                server_error::StartupError::from_port_check(port, &error)
-            );
-            std::process::exit(1);
-        }
-    }
+    };
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
     aw_config.port = port;
@@ -1273,11 +1272,7 @@ pub(crate) fn prepare_aw_server(
 
     // Check port availability before opening the datastore — opening the SQLite
     // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
-    if !is_port_available(port)
-        .map_err(|e| server_error::StartupError::from_port_check(port, &e))?
-    {
-        return Err(server_error::StartupError::port_conflict(port));
-    }
+    let port = port_fallback::resolve_for_startup(port, cli_args.port.is_some() || testing)?.port;
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
     aw_config.port = port;
@@ -1641,6 +1636,17 @@ pub fn run() {
                             return Ok(());
                         }
                     };
+                if let Some(notice) = port_fallback::notice() {
+                    if let Err(e) = app
+                        .notification()
+                        .builder()
+                        .title("ActivityWatch is using another port")
+                        .body(notice)
+                        .show()
+                    {
+                        warn!("Failed to show port fallback notification: {e}");
+                    }
+                }
                 // Keep a handle to the server worker for startup and tray settings.
                 // A missing key / invalid JSON / any error → false so
                 // aw-notify never autostarts unless the user explicitly enables it.

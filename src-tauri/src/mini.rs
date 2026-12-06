@@ -72,6 +72,9 @@ pub fn run() {
             }
         };
     let server_port = aw_config.port;
+    if let Some(notice) = crate::port_fallback::notice() {
+        show_notification("ActivityWatch is using another port", notice);
+    }
     let notify_datastore = server_state.datastore.clone();
     let notify_opt_in = crate::read_notify_enabled(&notify_datastore);
     manager::set_supporter(crate::read_supporter(&notify_datastore));
