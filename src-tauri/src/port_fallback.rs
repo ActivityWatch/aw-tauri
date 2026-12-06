@@ -49,12 +49,14 @@ pub(crate) fn resolve_for_startup(
     let resolved = resolve(
         requested,
         explicit,
-        saved_path.as_deref().and_then(read_saved),
+        saved_path
+            .as_deref()
+            .and_then(|path| read_saved(path, requested)),
         &crate::is_port_available,
         &crate::server_error::probe_activitywatch,
         &mut |port| {
             if let Some(path) = &saved_path {
-                if let Err(e) = std::fs::write(path, port.to_string()) {
+                if let Err(e) = std::fs::write(path, format!("{requested} {port}")) {
                     log::warn!("Could not remember fallback port {port}: {e}");
                 }
             }
@@ -63,13 +65,21 @@ pub(crate) fn resolve_for_startup(
     if let Some(notice) = &resolved.notice {
         log::warn!("{notice}");
         let _ = NOTICE.set(notice.clone());
+    } else if resolved.port != requested {
+        log::info!(
+            "Using port {} chosen earlier instead of {requested}",
+            resolved.port
+        );
     }
     Ok(resolved)
 }
 
-fn read_saved(path: &Path) -> Option<u16> {
-    let port: u16 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
-    FALLBACK_PORTS.contains(&port).then_some(port)
+/// The file holds `<requested> <fallback>`, so a choice only applies to the port it was made for.
+fn read_saved(path: &Path, requested: u16) -> Option<u16> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (for_port, port) = text.trim().split_once(' ')?;
+    let port: u16 = port.parse().ok()?;
+    (for_port.parse() == Ok(requested) && FALLBACK_PORTS.contains(&port)).then_some(port)
 }
 
 pub(crate) fn resolve(
@@ -82,10 +92,20 @@ pub(crate) fn resolve(
 ) -> Result<Resolved, StartupError> {
     let refused = match can_bind(requested) {
         Ok(true) => {
-            return Ok(Resolved {
-                port: requested,
-                notice: None,
-            })
+            // A fallback chosen earlier for this port stays in use, even when the port is
+            // free again: clients (the browser extension) were pointed at it. Never start
+            // beside a live ActivityWatch on it.
+            let port = match saved.filter(|_| !explicit) {
+                Some(port) => match can_bind(port) {
+                    Ok(true) => port,
+                    Ok(false) if is_activitywatch(port) => {
+                        return Err(StartupError::activitywatch_running(port))
+                    }
+                    _ => requested,
+                },
+                None => requested,
+            };
+            return Ok(Resolved { port, notice: None });
         }
         Ok(false) => return Err(StartupError::port_conflict(requested)),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !explicit => e,
@@ -97,6 +117,7 @@ pub(crate) fn resolve(
         .chain(FALLBACK_PORTS.into_iter().filter(|p| Some(*p) != saved));
     for port in candidates {
         match can_bind(port) {
+            Ok(true) if Some(port) == saved => return Ok(Resolved { port, notice: None }),
             Ok(true) => {
                 remember(port);
                 return Ok(Resolved {
@@ -199,8 +220,51 @@ mod tests {
             refused: [5600].into(),
             ..Default::default()
         };
-        let (r, _) = run(&os, 5600, false, Some(25600));
-        assert_eq!(r.unwrap().port, 25600);
+        let (r, saved) = run(&os, 5600, false, Some(25600));
+        let r = r.unwrap();
+        // Told once when it was chosen; a reuse stays quiet and rewrites nothing.
+        assert_eq!((r.port, r.notice), (25600, None));
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn saved_port_outlives_the_reservation() {
+        // 5600 is free again, but clients were moved to 5611: keep serving there.
+        let (r, saved) = run(&Os::default(), 5600, false, Some(5611));
+        let r = r.unwrap();
+        assert_eq!((r.port, r.notice), (5611, None));
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn saved_port_is_not_used_beside_a_live_activitywatch_or_when_held_by_others() {
+        let live = Os {
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let message = run(&live, 5600, false, Some(5611))
+            .0
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+
+        let held = Os {
+            in_use: [5611].into(),
+            ..Default::default()
+        };
+        assert_eq!(run(&held, 5600, false, Some(5611)).0.unwrap().port, 5600);
+    }
+
+    #[test]
+    fn explicit_port_ignores_the_saved_fallback() {
+        assert_eq!(
+            run(&Os::default(), 5600, true, Some(5611)).0.unwrap().port,
+            5600
+        );
     }
 
     #[test]
@@ -280,16 +344,17 @@ mod tests {
     }
 
     #[test]
-    fn saved_port_must_be_on_the_fixed_list() {
+    fn saved_choice_applies_only_to_its_port_and_the_fixed_list() {
         let dir = std::env::temp_dir().join(format!("aw-port-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(SAVED_PORT_FILE);
-        std::fs::write(&file, "25600\n").unwrap();
-        assert_eq!(read_saved(&file), Some(25600));
-        std::fs::write(&file, "80").unwrap();
-        assert_eq!(read_saved(&file), None);
-        std::fs::write(&file, "junk").unwrap();
-        assert_eq!(read_saved(&file), None);
+        std::fs::write(&file, "5600 25600\n").unwrap();
+        assert_eq!(read_saved(&file, 5600), Some(25600));
+        assert_eq!(read_saved(&file, 5700), None, "made for another port");
+        for bad in ["5600 80", "5600", "junk", "25600"] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(read_saved(&file, 5600), None, "{bad}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

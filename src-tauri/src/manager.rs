@@ -1009,12 +1009,7 @@ fn start_generic_module_thread(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
-        // Use custom args if provided, otherwise only pass port arg if it's not the default (5600)
-        if let Some(ref args) = custom_args {
-            command.args(args);
-        } else if server_port != 5600 {
-            command.args(["--port", server_port.to_string().as_str()]);
-        }
+        command.args(generic_module_args(custom_args.as_deref(), server_port));
 
         // Set creation flags on Windows to hide console window
         #[cfg(windows)]
@@ -1101,6 +1096,21 @@ fn start_generic_module_thread(
         })
         .expect("Failed to send module stopped message");
     });
+}
+
+/// Arguments for a generic module: its custom args plus the server port when that is not the
+/// default (5600), so a module with unrelated custom args still finds a server on another port.
+/// A `--port` the user wrote into the custom args wins.
+fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
+    let mut args = custom_args.map(<[String]>::to_vec).unwrap_or_default();
+    let has_port = args
+        .iter()
+        .any(|a| a == "--port" || a.starts_with("--port="));
+    if server_port != 5600 && !has_port {
+        args.push("--port".to_string());
+        args.push(server_port.to_string());
+    }
+    args
 }
 
 fn start_notify_module_thread(
@@ -1621,6 +1631,30 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_module_args_add_the_server_port_next_to_custom_args() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5611),
+            ["--poll-interval", "30", "--port", "5611"]
+        );
+        assert_eq!(generic_module_args(None, 5611), ["--port", "5611"]);
+    }
+
+    #[test]
+    fn generic_module_args_leave_the_default_port_and_explicit_ports_alone() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5600),
+            ["--poll-interval", "30"]
+        );
+        assert!(generic_module_args(None, 5600).is_empty());
+        for explicit in [vec!["--port", "5700"], vec!["--port=5700"]] {
+            let explicit: Vec<String> = explicit.into_iter().map(String::from).collect();
+            assert_eq!(generic_module_args(Some(&explicit), 5611), explicit);
+        }
+    }
+
     use super::*;
 
     fn state_with_module(
