@@ -152,15 +152,6 @@ struct Module {
 }
 
 impl Module {
-    /// A manual start or stop supersedes a crash worker's exhausted-retry decision.
-    fn stop_after_restart_limit(&mut self, generation: u64) -> bool {
-        if self.generation != generation || self.pending_shutdown {
-            return false;
-        }
-        self.pending_shutdown = true;
-        true
-    }
-
     /// Whether the module is meant to be running right now: running, starting, or queued to
     /// restart after a stop that already signalled the process. `run_state` alone lags a
     /// restart request (it stays `Some(false)` until the replacement reports `Started`), so
@@ -1919,13 +1910,15 @@ mod tests {
     fn stale_restart_limit_does_not_cancel_manual_start() {
         let mut state = state_with_module("aw-watcher", 3, None);
         state.stopped_module("aw-watcher", 1234);
-        // The crash worker snapshots its generation, then releases the manager lock.
-        let generation = state.modules["aw-watcher"].generation;
+        // The limit decision is made under the exit handler's lock, before a manual
+        // start can arrive. Its later alert must not describe the replacement.
+        let CrashPlan::LimitReached { generation } = state.plan_after_crash("aw-watcher") else {
+            panic!("expected restart limit");
+        };
         assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
 
-        // The old worker resumes after the fresh start request but before Started.
-        let module = state.modules.get_mut("aw-watcher").unwrap();
-        assert!(!module.stop_after_restart_limit(generation));
+        assert!(!state.crash_alert_current("aw-watcher", generation, true));
+        let module = &state.modules["aw-watcher"];
         assert!(!module.pending_shutdown);
         assert_eq!(module.restart_count, 0);
     }
@@ -1934,20 +1927,24 @@ mod tests {
     fn restart_limit_does_not_warn_after_stop() {
         let mut state = state_with_module("aw-watcher", 3, None);
         state.stopped_module("aw-watcher", 1234);
-        let generation = state.modules["aw-watcher"].generation;
         state.stop_modules();
-        let module = state.modules.get_mut("aw-watcher").unwrap();
-        assert!(!module.stop_after_restart_limit(generation));
-        assert!(module.pending_shutdown);
+        assert!(matches!(
+            state.plan_after_crash("aw-watcher"),
+            CrashPlan::Intentional
+        ));
+        assert!(state.modules["aw-watcher"].pending_shutdown);
     }
 
     #[test]
     fn restart_limit_stops_current_generation() {
         let mut state = state_with_module("aw-watcher", 3, None);
         state.stopped_module("aw-watcher", 1234);
-        let module = state.modules.get_mut("aw-watcher").unwrap();
-        assert!(module.stop_after_restart_limit(module.generation));
-        assert!(module.pending_shutdown);
+        let generation = state.modules["aw-watcher"].generation;
+        assert!(matches!(
+            state.plan_after_crash("aw-watcher"),
+            CrashPlan::LimitReached { generation: g } if g == generation
+        ));
+        assert!(state.modules["aw-watcher"].pending_shutdown);
     }
 
     #[test]
@@ -2612,7 +2609,6 @@ mod tests {
             ["aw-watcher-afk", "aw-sync"]
         );
     }
-
 
     #[test]
     fn tray_click_on_unknown_module_is_ignored() {
