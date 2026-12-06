@@ -1792,11 +1792,15 @@ pub fn run() {
                             .reveal_item_in_dir(config_dir)
                             .expect("Failed to open config folder");
                     } else if event.id().0 == "log_folder" {
-                        let log_path = logging::get_log_path();
-                        let log_dir = log_path.parent().unwrap_or(&log_path);
-                        app.opener()
-                            .reveal_item_in_dir(log_dir)
-                            .expect("Failed to open log folder");
+                        match logging::get_log_path() {
+                            Ok(log_path) => {
+                                let log_dir = log_path.parent().unwrap_or(&log_path);
+                                if let Err(e) = app.opener().reveal_item_in_dir(log_dir) {
+                                    eprintln!("Failed to open log folder: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("Failed to get log folder: {e}"),
+                        }
                     } else if event.id().0 == manager::SUPPORT_ID {
                         if let Err(e) = app.opener().open_url(manager::SUPPORT_URL, None::<&str>) {
                             warn!("Failed to open support page: {}", e);
