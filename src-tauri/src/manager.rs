@@ -1098,18 +1098,22 @@ fn start_generic_module_thread(
     });
 }
 
-/// Arguments for a generic module: its custom args plus the server port when that is not the
-/// default (5600), so a module with unrelated custom args still finds a server on another port.
-/// A `--port` the user wrote into the custom args wins.
+/// Arguments for a generic module: the server port when that is not the default (5600), then
+/// its custom args, so a module with unrelated custom args still finds a server on another
+/// port. The port goes first because custom args may hold a subcommand or a `--` terminator,
+/// after which an appended `--port` would be misread. A `--port` the user wrote into the
+/// custom args wins.
 fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
-    let mut args = custom_args.map(<[String]>::to_vec).unwrap_or_default();
-    let has_port = args
+    let custom = custom_args.unwrap_or_default();
+    let has_port = custom
         .iter()
         .any(|a| a == "--port" || a.starts_with("--port="));
+    let mut args = Vec::with_capacity(custom.len() + 2);
     if server_port != 5600 && !has_port {
         args.push("--port".to_string());
         args.push(server_port.to_string());
     }
+    args.extend_from_slice(custom);
     args
 }
 
@@ -1632,13 +1636,24 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 #[cfg(test)]
 mod tests {
     #[test]
-    fn generic_module_args_add_the_server_port_next_to_custom_args() {
+    fn generic_module_args_add_the_server_port_before_custom_args() {
         let custom = vec!["--poll-interval".to_string(), "30".to_string()];
         assert_eq!(
             generic_module_args(Some(&custom), 5611),
-            ["--poll-interval", "30", "--port", "5611"]
+            ["--port", "5611", "--poll-interval", "30"]
         );
         assert_eq!(generic_module_args(None, 5611), ["--port", "5611"]);
+        // A subcommand and a `--` terminator stay after the port, so they still parse.
+        let sub = vec!["daemon".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&sub), 5611),
+            ["--port", "5611", "daemon"]
+        );
+        let terminated = vec!["--".to_string(), "x".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&terminated), 5611),
+            ["--port", "5611", "--", "x"]
+        );
     }
 
     #[test]
