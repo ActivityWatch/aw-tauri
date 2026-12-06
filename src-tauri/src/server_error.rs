@@ -17,6 +17,12 @@ impl StartupError {
         Self::PortConflict(port_conflict_message(port, activitywatch))
     }
 
+    /// A candidate port is held by a running ActivityWatch: starting a second server would
+    /// split the data, so stop with the existing "already running" message.
+    pub(crate) fn activitywatch_running(port: u16) -> Self {
+        Self::PortConflict(port_conflict_message(port, true))
+    }
+
     /// The pre-flight bind failed for a reason other than "in use". A permission
     /// error means the OS withheld the port (on Windows, usually a range reserved
     /// by Hyper-V/WSL: WSAEACCES, 10013), so say that instead of a raw OS error.
@@ -92,7 +98,7 @@ fn port_conflict_message(port: u16, activitywatch: bool) -> String {
     }
 }
 
-fn probe_activitywatch(port: u16) -> bool {
+pub(crate) fn probe_activitywatch(port: u16) -> bool {
     let probe = || -> Option<bool> {
         // Only inspect this loopback listener: never follow redirects or use
         // environment proxies. A failed/unauthorized probe stays generic.
