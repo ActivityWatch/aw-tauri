@@ -34,6 +34,18 @@ enum MiniEvent {
     },
 }
 
+impl MiniEvent {
+    fn server_task_failed(join_error: tauri::Error) -> Self {
+        let failure = crate::server_error::StartupError::from(format!(
+            "ActivityWatch server stopped unexpectedly: {join_error}"
+        ));
+        Self::ServerFailed {
+            title: failure.notification_title(),
+            message: failure.to_string(),
+        }
+    }
+}
+
 pub fn run() {
     let cli_args = crate::get_cli_args();
 
@@ -91,11 +103,7 @@ pub fn run() {
             }
             Err(join_err) => {
                 error!("Rocket task panicked: {join_err:?}");
-                let failure = crate::server_error::StartupError::from(format!("{join_err:?}"));
-                let _ = server_proxy.send_event(MiniEvent::ServerFailed {
-                    title: failure.notification_title(),
-                    message: failure.to_string(),
-                });
+                let _ = server_proxy.send_event(MiniEvent::server_task_failed(join_err));
             }
             Ok(Ok(_)) => {
                 // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
@@ -386,7 +394,32 @@ fn show_notification(title: &str, message: &str) {
 
 #[cfg(test)]
 mod log_tests {
-    use super::startup_message;
+    use super::{startup_message, MiniEvent};
+
+    #[test]
+    fn server_task_failure_explains_that_tracking_stopped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let join_error = runtime.block_on(async {
+            tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async {
+                panic!("test server panic")
+            }))
+            .await
+            .unwrap_err()
+        });
+        let MiniEvent::ServerFailed { title, message } = MiniEvent::server_task_failed(join_error)
+        else {
+            panic!("task failure must produce a server failure notification");
+        };
+        assert_eq!(title, "ActivityWatch Error");
+        assert!(
+            message.starts_with("ActivityWatch server stopped unexpectedly: "),
+            "{message}"
+        );
+        assert!(message.contains("test server panic"), "{message}");
+    }
 
     #[test]
     fn startup_message_does_not_log_the_api_token() {
