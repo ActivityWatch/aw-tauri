@@ -888,9 +888,19 @@ fn run_daemon() {
         .port
         .unwrap_or(if testing { 5666 } else { config.port });
 
-    if !is_port_available(port).expect("Failed to check port availability") {
-        eprintln!("{}", server_error::StartupError::port_conflict(port));
-        std::process::exit(1);
+    match is_port_available(port) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("{}", server_error::StartupError::port_conflict(port));
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                server_error::StartupError::from_port_check(port, &error)
+            );
+            std::process::exit(1);
+        }
     }
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
@@ -1042,7 +1052,9 @@ pub(crate) fn prepare_aw_server(
 
     // Check port availability before opening the datastore — opening the SQLite
     // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
-    if !is_port_available(port).map_err(|e| format!("Failed to check port availability: {e}"))? {
+    if !is_port_available(port)
+        .map_err(|e| server_error::StartupError::from_port_check(port, &e))?
+    {
         return Err(server_error::StartupError::port_conflict(port));
     }
 
