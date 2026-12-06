@@ -4,7 +4,26 @@ use std::{fmt, io::Read, time::Duration};
 #[derive(Debug)]
 pub(crate) enum StartupError {
     PortConflict(String),
+    /// The OS withheld `port`; `fallback` is a free port from [`FALLBACK_PORTS`].
+    PortReserved {
+        port: u16,
+        fallback: Option<u16>,
+    },
     Other(String),
+}
+
+/// Ports offered when the OS withholds the configured one. A fixed list, not a
+/// random free port, so users and the browser extension can find the server.
+/// Spread more than 100 apart: Windows reserves whole blocks (often 100 ports),
+/// so a neighbour of 5600 is usually reserved too.
+pub(crate) const FALLBACK_PORTS: [u16; 4] = [5710, 5820, 6600, 7600];
+
+/// The first fallback port that binds right now, skipping `requested`.
+fn find_fallback_port(requested: u16) -> Option<u16> {
+    FALLBACK_PORTS
+        .into_iter()
+        .filter(|&port| port != requested)
+        .find(|&port| matches!(crate::is_port_available(port), Ok(true)))
 }
 
 impl StartupError {
@@ -22,7 +41,10 @@ impl StartupError {
     /// by Hyper-V/WSL: WSAEACCES, 10013), so say that instead of a raw OS error.
     pub(crate) fn from_port_check(port: u16, error: &std::io::Error) -> Self {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
-            Self::PortConflict(port_reserved_message(port))
+            Self::PortReserved {
+                port,
+                fallback: find_fallback_port(port),
+            }
         } else {
             Self::Other(format!("Failed to check port availability: {error}"))
         }
@@ -40,7 +62,19 @@ impl StartupError {
     }
 
     pub(crate) fn is_port_conflict(&self) -> bool {
-        matches!(self, Self::PortConflict(_))
+        matches!(self, Self::PortConflict(_) | Self::PortReserved { .. })
+    }
+
+    /// `(reserved port, free fallback port)` when switching ports would let
+    /// ActivityWatch start.
+    pub(crate) fn reserved_fallback(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::PortReserved {
+                port,
+                fallback: Some(fallback),
+            } => Some((*port, *fallback)),
+            _ => None,
+        }
     }
 }
 
@@ -54,17 +88,27 @@ impl fmt::Display for StartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PortConflict(message) | Self::Other(message) => formatter.write_str(message),
+            Self::PortReserved { port, fallback } => {
+                formatter.write_str(&port_reserved_message(*port, *fallback))
+            }
         }
     }
 }
 
-fn port_reserved_message(port: u16) -> String {
-    format!(
+fn port_reserved_message(port: u16, fallback: Option<u16>) -> String {
+    let mut message = format!(
         "The operating system does not allow ActivityWatch to use port {port}. \
          On Windows this usually means Hyper-V or WSL reserved a port range that includes it \
          (run `netsh interface ipv4 show excludedportrange protocol=tcp` to check). \
          Start aw-tauri with another port using --port, or reserve {port} for ActivityWatch."
-    )
+    );
+    if let Some(fallback) = fallback {
+        message.push_str(&format!(
+            " Port {fallback} is free: set `port = {fallback}` in config.toml or pass --port {fallback}, \
+             and set the same port in the browser extension."
+        ));
+    }
+    message
 }
 
 fn port_conflict_message(port: u16, activitywatch: bool) -> String {
@@ -213,6 +257,34 @@ mod tests {
         assert!(!message.contains("os error"));
         let other = std::io::Error::from(std::io::ErrorKind::InvalidInput);
         assert!(!StartupError::from_port_check(5600, &other).is_port_conflict());
+    }
+
+    #[test]
+    fn reserved_port_offers_a_free_fallback() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let failure = StartupError::from_port_check(5600, &denied);
+        // CI may hold any one candidate; with all four busy there is no offer.
+        if let Some((port, fallback)) = failure.reserved_fallback() {
+            assert_eq!(port, 5600);
+            assert!(FALLBACK_PORTS.contains(&fallback));
+            assert!(failure.to_string().contains(&format!("--port {fallback}")));
+        }
+        let failure = StartupError::PortReserved {
+            port: 5600,
+            fallback: None,
+        };
+        assert_eq!(failure.reserved_fallback(), None);
+        assert!(!failure.to_string().contains("is free"));
+    }
+
+    #[test]
+    fn fallback_skips_busy_and_requested_ports() {
+        let first = FALLBACK_PORTS[0];
+        // Hold the first candidate (unless something else already does).
+        let _held = std::net::TcpListener::bind(("127.0.0.1", first));
+        let fallback = find_fallback_port(FALLBACK_PORTS[1]);
+        assert_ne!(fallback, Some(first));
+        assert_ne!(fallback, Some(FALLBACK_PORTS[1]));
     }
 
     #[test]

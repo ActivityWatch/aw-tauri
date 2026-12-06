@@ -83,6 +83,28 @@ pub(crate) fn persist_module_autostart(name: &str, enabled: bool) -> Result<(), 
     }
 }
 
+/// Sets the top-level `port`, keeping comments and the rest of the file.
+pub(crate) fn set_port(source: &str, port: u16) -> Result<String, String> {
+    let mut doc: DocumentMut = source
+        .parse()
+        .map_err(|e| format!("Could not parse config file: {e}"))?;
+    doc["port"] = toml_edit::value(i64::from(port));
+    Ok(doc.to_string())
+}
+
+/// Saves `port` to the config file so the next start (and every watcher it
+/// spawns) uses it.
+pub(crate) fn persist_port(port: u16) -> Result<(), String> {
+    let _guard = autostart::PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = get_config_path();
+    let source = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read config file {}: {e}", path.display()))?;
+    write_atomic(&path, set_port(&source, port)?)
+        .map_err(|e| format!("Failed to write config file {}: {e}", path.display()))
+}
+
 /// Persists a tray module click (see [`persist_module_autostart`]), logging
 /// instead of failing: the module has already been started/stopped either way.
 pub(crate) fn persist_module_click(name: &str, enabled: bool) {
@@ -392,7 +414,7 @@ pub(crate) fn set_module_autostart(
 
 #[cfg(test)]
 mod tests {
-    use super::{set_module_autostart, write_atomic};
+    use super::{set_module_autostart, set_port, write_atomic};
     use crate::{write_formatted_config, AutostartConfig, ModuleEntry, UpdatesConfig, UserConfig};
 
     /// A unique scratch dir under the system temp dir; never the real config dir.
@@ -759,6 +781,19 @@ aw-watcher-input = "--poll-time 60"
     #[test]
     fn tray_toggle_leaves_malformed_config_alone() {
         assert!(set_module_autostart("port = \n[autostart", "aw-awatcher", true).is_err());
+    }
+
+    #[test]
+    fn set_port_rewrites_only_the_port() {
+        let source = first_run_config();
+        let updated = set_port(&source, 5710).unwrap();
+        assert_eq!(parse(&updated).port, 5710);
+        assert_eq!(modules_of(&updated), modules_of(&source));
+        assert_eq!(updated.replace("port = 5710", "port = 5600"), source);
+        // A config without `port` gets a top-level key, not one inside a table.
+        let bare = source.replace("port = 5600\n", "");
+        assert_eq!(parse(&set_port(&bare, 6600).unwrap()).port, 6600);
+        assert!(set_port("port = [", 5710).is_err());
     }
 
     #[test]

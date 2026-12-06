@@ -999,9 +999,59 @@ fn run_daemon() {
     }
 }
 
+/// Offer to move ActivityWatch to a free port when the OS withholds the
+/// configured one. On "switch", the port is saved to config.toml and the app
+/// restarts; spawned watchers follow because they get `--port` from the manager.
+fn offer_port_switch(app: &AppHandle, port: u16, fallback: u16) {
+    let app = app.clone();
+    let config_path = get_config_path();
+    app.clone()
+        .dialog()
+        .message(format!(
+            "The operating system does not allow ActivityWatch to use port {port}. \
+             On Windows this usually means Hyper-V or WSL reserved a port range that includes it.\n\n\
+             Switch ActivityWatch to port {fallback}? This saves `port = {fallback}` in {} and \
+             restarts ActivityWatch. Watchers started by ActivityWatch follow automatically; \
+             set the same port in the browser extension's settings.",
+            config_path.display()
+        ))
+        .title("ActivityWatch could not use its port")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            format!("Use port {fallback}"),
+            "Quit".to_string(),
+        ))
+        .show(move |switch| {
+            if !switch {
+                info!("User kept port {port}; exiting");
+                app.exit(1);
+                return;
+            }
+            match config_edit::persist_port(fallback) {
+                Ok(()) => {
+                    info!("Switched the server port from {port} to {fallback}; restarting");
+                    app.restart();
+                }
+                Err(e) => {
+                    error!("Could not save port {fallback}: {e}");
+                    app.exit(1);
+                }
+            }
+        });
+}
+
 /// Port conflicts notify instead of opening a modal, including login launches.
+/// A withheld config port with a free fallback asks to switch instead.
 fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
     error!("{failure}");
+    let cli_args = get_cli_args();
+    // An explicit --port is never overridden, and --testing ignores the config port.
+    if let (Some((port, fallback)), None, false) =
+        (failure.reserved_fallback(), cli_args.port, cli_args.testing)
+    {
+        offer_port_switch(app, port, fallback);
+        return;
+    }
     if failure.is_port_conflict() {
         // The Tauri plugin returns before sending; deliver synchronously before
         // exiting or the process can disappear before the notification is sent.
