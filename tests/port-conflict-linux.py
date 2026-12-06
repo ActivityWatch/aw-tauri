@@ -3,6 +3,7 @@
 
 Requires python3-dbus, python3-gi, dbus-run-session and Xvfb. Build aw-tauri,
 then run with /usr/bin/python3 tests/port-conflict-linux.py /path/to/aw-tauri.
+Add --notification-error to test the dialog fallback (also requires xdotool).
 The script starts its own dbus-run-session and Xvfb; it never uses the live
 session bus. The fake loopback server and isolated child HOME leave user data alone.
 """
@@ -25,6 +26,7 @@ from gi.repository import GLib
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
+    notification_error = "--notification-error" in sys.argv[2:]
     if os.environ.get("AW_PORT_CONFLICT_ISOLATED") != "1":
         env = dict(os.environ)
         env["AW_PORT_CONFLICT_ISOLATED"] = "1"
@@ -38,6 +40,7 @@ def main():
                 sys.executable,
                 str(Path(__file__).resolve()),
                 str(binary),
+                *sys.argv[2:],
             ],
             env=env,
         )
@@ -88,6 +91,11 @@ def main():
                     "before_exit": proc is not None and proc.poll() is None,
                 }
             )
+            if notification_error:
+                raise dbus.exceptions.DBusException(
+                    "Notification service unavailable",
+                    name="org.freedesktop.DBus.Error.ServiceUnknown",
+                )
             return 1
 
     notification = Notifications(notification_name, "/org/freedesktop/Notifications")
@@ -136,11 +144,41 @@ def main():
                     )
                     loop = GLib.MainLoop()
                     timed_out = False
+                    dialog_seen = False
 
                     def poll():
+                        nonlocal dialog_seen
                         if proc.poll() is not None:
                             loop.quit()
                             return False
+                        if notification_error and not dialog_seen:
+                            windows = subprocess.run(
+                                [
+                                    "xdotool",
+                                    "search",
+                                    "--onlyvisible",
+                                    "--pid",
+                                    str(proc.pid),
+                                    "--name",
+                                    "^ActivityWatch could not start$",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if windows.returncode == 0:
+                                dialog_seen = True
+                                subprocess.run(
+                                    [
+                                        "xdotool",
+                                        "windowfocus",
+                                        "--sync",
+                                        windows.stdout.splitlines()[0],
+                                        "key",
+                                        "Return",
+                                    ],
+                                    check=True,
+                                )
                         return True
 
                     def timeout():
@@ -161,7 +199,12 @@ def main():
                             proc.wait()
                     output.seek(0)
                     logs = output.read()
+                for log_file in (Path(home) / "cache").rglob("aw-tauri.log"):
+                    logs += log_file.read_text()
                 assert not timed_out, logs
+                if notification_error:
+                    assert dialog_seen, ("No visible fallback dialog", logs)
+                    assert "Failed to show startup notification" in logs, logs
                 assert proc.returncode == 1, (proc.returncode, logs)
                 assert "/api/0/info" in requests, (requests, logs)
                 matches = [item for item in seen if "aw-qt" in item["body"]]
@@ -170,9 +213,14 @@ def main():
                 assert str(port) in matches[0]["body"], seen
                 assert "startup entries" in matches[0]["body"], seen
                 print(json.dumps(seen, indent=2))
-                print(
-                    "PASS: ActivityWatch conflict notification delivered before exit 1"
-                )
+                if notification_error:
+                    print(
+                        "PASS: notification failure shows a dialog; dismissal exits 1"
+                    )
+                else:
+                    print(
+                        "PASS: ActivityWatch conflict notification delivered before exit 1"
+                    )
         finally:
             server.shutdown()
             thread.join(timeout=5)
