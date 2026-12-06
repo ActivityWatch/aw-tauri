@@ -445,7 +445,7 @@ mod tests {
             .set_modified(oldest)
             .unwrap();
         for i in 0..=MAX_ROTATED_LOGS {
-            let path = dir.join(format!("aw-tauri.2026-01-0{}_00-00-00.log", i + 1));
+            let path = dir.join(format!("aw-tauri.2026-01-{:02}_00-00-00.log", i + 1));
             fs::write(&path, "x").unwrap();
             File::options()
                 .write(true)
