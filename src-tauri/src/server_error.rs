@@ -42,6 +42,16 @@ impl StartupError {
     pub(crate) fn is_port_conflict(&self) -> bool {
         matches!(self, Self::PortConflict(_))
     }
+
+    /// Port conflicts happen at bind time. Other failures can fire after the
+    /// server has already been running, so they must not say "could not start".
+    pub(crate) fn notification_title(&self) -> &'static str {
+        if self.is_port_conflict() {
+            "ActivityWatch could not start"
+        } else {
+            "ActivityWatch Error"
+        }
+    }
 }
 
 impl From<String> for StartupError {
@@ -198,7 +208,15 @@ mod tests {
 
     #[test]
     fn oversized_responses_stay_generic() {
-        with_response(response(&"x".repeat(4097)), |port| {
+        // First 4097 bytes must themselves be valid ActivityWatch JSON so a
+        // missing `bytes.len() > 4096` check still fails even when take(4097)
+        // remains. Pad hostname until the object is exactly 4097 bytes.
+        let prefix = r#"{"hostname":""#;
+        let suffix = r#"","version":"v0.14.0","testing":false}"#;
+        let hostname_len = 4097 - prefix.len() - suffix.len();
+        let body = format!("{prefix}{}{suffix}", "x".repeat(hostname_len));
+        assert_eq!(body.len(), 4097);
+        with_response(response(&body), |port| {
             assert!(!probe_activitywatch(port));
         });
     }
@@ -221,13 +239,24 @@ mod tests {
             let error: rocket::Error =
                 rocket::error::ErrorKind::Bind(std::io::Error::from(std::io::ErrorKind::AddrInUse))
                     .into();
-            assert!(StartupError::from_launch(port, &error).is_port_conflict());
+            let failure = StartupError::from_launch(port, &error);
+            assert!(failure.is_port_conflict());
+            assert_eq!(
+                failure.notification_title(),
+                "ActivityWatch could not start"
+            );
         });
         let error: rocket::Error = rocket::error::ErrorKind::Bind(std::io::Error::from(
             std::io::ErrorKind::PermissionDenied,
         ))
         .into();
-        assert!(!StartupError::from_launch(5600, &error).is_port_conflict());
+        let other = StartupError::from_launch(5600, &error);
+        assert!(!other.is_port_conflict());
+        assert_eq!(other.notification_title(), "ActivityWatch Error");
+        assert_eq!(
+            StartupError::from("task panicked".to_string()).notification_title(),
+            "ActivityWatch Error"
+        );
     }
 
     #[test]

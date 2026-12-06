@@ -28,7 +28,10 @@ enum MiniEvent {
     Manager(manager::ManagerEvent),
     /// Rocket shut down cleanly, e.g. on SIGTERM.
     ServerStopped,
-    ServerFailed(String),
+    ServerFailed {
+        title: &'static str,
+        message: String,
+    },
 }
 
 pub fn run() {
@@ -80,13 +83,19 @@ pub fn run() {
         match rocket_handle.await {
             Ok(Err(e)) => {
                 error!("Server exited with error: {e:?}");
-                let _ = server_proxy.send_event(MiniEvent::ServerFailed(
-                    crate::server_error::StartupError::from_launch(server_port, &e).to_string(),
-                ));
+                let failure = crate::server_error::StartupError::from_launch(server_port, &e);
+                let _ = server_proxy.send_event(MiniEvent::ServerFailed {
+                    title: failure.notification_title(),
+                    message: failure.to_string(),
+                });
             }
             Err(join_err) => {
                 error!("Rocket task panicked: {join_err:?}");
-                let _ = server_proxy.send_event(MiniEvent::ServerFailed(format!("{join_err:?}")));
+                let failure = crate::server_error::StartupError::from(format!("{join_err:?}"));
+                let _ = server_proxy.send_event(MiniEvent::ServerFailed {
+                    title: failure.notification_title(),
+                    message: failure.to_string(),
+                });
             }
             Ok(Ok(_)) => {
                 // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
@@ -178,8 +187,8 @@ pub fn run() {
                 crate::close_datastore(&notify_datastore);
                 *control_flow = ControlFlow::Exit;
             }
-            Event::UserEvent(MiniEvent::ServerFailed(msg)) => {
-                show_notification("ActivityWatch could not start", &msg);
+            Event::UserEvent(MiniEvent::ServerFailed { title, message }) => {
+                show_notification(title, &message);
                 if let Ok(mut state) = manager_state.lock() {
                     state.stop_modules();
                 }
