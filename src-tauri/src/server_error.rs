@@ -17,6 +17,17 @@ impl StartupError {
         Self::PortConflict(port_conflict_message(port, activitywatch))
     }
 
+    /// The pre-flight bind failed for a reason other than "in use". A permission
+    /// error means the OS withheld the port (on Windows, usually a range reserved
+    /// by Hyper-V/WSL: WSAEACCES, 10013), so say that instead of a raw OS error.
+    pub(crate) fn from_port_check(port: u16, error: &std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::PortConflict(port_reserved_message(port))
+        } else {
+            Self::Other(format!("Failed to check port availability: {error}"))
+        }
+    }
+
     pub(crate) fn from_launch(port: u16, error: &rocket::Error) -> Self {
         match error.kind() {
             rocket::error::ErrorKind::Bind(error)
@@ -45,6 +56,15 @@ impl fmt::Display for StartupError {
             Self::PortConflict(message) | Self::Other(message) => formatter.write_str(message),
         }
     }
+}
+
+fn port_reserved_message(port: u16) -> String {
+    format!(
+        "The operating system does not allow ActivityWatch to use port {port}. \
+         On Windows this usually means Hyper-V or WSL reserved a port range that includes it \
+         (run `netsh interface ipv4 show excludedportrange protocol=tcp` to check). \
+         Start aw-tauri with another port using --port, or reserve {port} for ActivityWatch."
+    )
 }
 
 fn port_conflict_message(port: u16, activitywatch: bool) -> String {
@@ -181,6 +201,18 @@ mod tests {
         with_response(response(&"x".repeat(4097)), |port| {
             assert!(!probe_activitywatch(port));
         });
+    }
+
+    #[test]
+    fn permission_denied_preflight_explains_reserved_port() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let failure = StartupError::from_port_check(5600, &denied);
+        assert!(failure.is_port_conflict());
+        let message = failure.to_string();
+        assert!(message.contains("5600") && message.contains("excludedportrange"));
+        assert!(!message.contains("os error"));
+        let other = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        assert!(!StartupError::from_port_check(5600, &other).is_port_conflict());
     }
 
     #[test]
