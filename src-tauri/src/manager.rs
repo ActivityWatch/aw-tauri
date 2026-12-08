@@ -1441,18 +1441,36 @@ fn discover_modules() -> BTreeMap<String, PathBuf> {
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     let install_paths = crate::dirs::get_install_discovery_paths();
 
-    // Always include install-relative paths at runtime (not only those snapshotted into
-    // config.toml on first run) so upgrades find bundled modules. Config discovery_paths
-    // outrank install-relative paths, which outrank PATH.
-    let paths = merge_discovery_roots(&[&config.discovery_paths, &install_paths, &env_paths]);
-
-    let found_modules = find_modules_in(&paths, &excluded);
+    let found_modules = discover_unix_modules(
+        &config.discovery_paths,
+        &install_paths,
+        &env_paths,
+        &excluded,
+    );
 
     debug!(
         "Discovered modules: {:?}",
         found_modules.keys().collect::<Vec<_>>()
     );
     found_modules
+}
+
+/// Builds the prioritized Unix discovery root list and searches it for modules.
+///
+/// Split out from `discover_modules` so root merging and search can be tested together
+/// without mutating process-wide `PATH` or config state.
+#[cfg(unix)]
+fn discover_unix_modules(
+    config_paths: &[PathBuf],
+    install_paths: &[PathBuf],
+    env_paths: &[PathBuf],
+    excluded: &[&str],
+) -> BTreeMap<String, PathBuf> {
+    // Always include install-relative paths at runtime (not only those snapshotted into
+    // config.toml on first run) so upgrades find bundled modules. Config discovery_paths
+    // outrank install-relative paths, which outrank PATH.
+    let paths = merge_discovery_roots(&[config_paths, install_paths, env_paths]);
+    find_modules_in(&paths, excluded)
 }
 
 /// Searches `roots` and their `aw-*` subdirectories for executable `aw-*` modules.
@@ -1974,47 +1992,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn find_modules_prefers_earlier_roots_and_handles_colons() {
+    fn discover_unix_modules_preserves_priority_and_handles_colons() {
         let dir = env::temp_dir().join(format!(
             "aw-tauri-discover-priority-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let high = dir.join("dir:with:colons");
-        let low = dir.join("low");
-        let high_sub = high.join("aw-watcher-window");
-        fs::create_dir_all(&high_sub).unwrap();
-        fs::create_dir_all(&low).unwrap();
+        let config_dir = dir.join("dir:with:colons");
+        let install_dir = dir.join("install");
+        let env_dir = dir.join("path");
+        let config_sub = config_dir.join("aw-watcher-window");
+        fs::create_dir_all(&config_sub).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&env_dir).unwrap();
 
         let make = |path: PathBuf| {
             fs::write(&path, "").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
-        let high_window = make(high_sub.join("aw-watcher-window"));
-        let high_afk = make(high.join("aw-watcher-afk"));
-        let low_window = make(low.join("aw-watcher-window"));
-        let low_only = make(low.join("aw-watcher-input"));
+        let config_window = make(config_sub.join("aw-watcher-window"));
+        let config_afk = make(config_dir.join("aw-watcher-afk"));
+        let install_window = make(install_dir.join("aw-watcher-window"));
+        let install_only = make(install_dir.join("aw-watcher-web"));
+        let _env_window = make(env_dir.join("aw-watcher-window"));
+        let env_only = make(env_dir.join("aw-watcher-input"));
 
-        // Even when a high-priority subdir also appears as a lower-priority root
-        // (e.g. via $PATH), the higher-priority root must win.
-        let found = find_modules_in(&[high.clone(), low.clone(), high_sub.clone()], &[]);
-        assert_eq!(found["aw-watcher-window"], high_window);
-        assert_eq!(found["aw-watcher-afk"], high_afk);
-        assert_eq!(found["aw-watcher-input"], low_only);
+        // Exercise the full root-building + search path: a colon in a configured root
+        // must not break discovery, config > install > PATH must hold, and a config
+        // subdir also present on PATH must stay at config priority.
+        let found = discover_unix_modules(
+            std::slice::from_ref(&config_dir),
+            std::slice::from_ref(&install_dir),
+            &[env_dir.clone(), config_sub.clone()],
+            &[],
+        );
+        assert_eq!(found["aw-watcher-window"], config_window);
+        assert_eq!(found["aw-watcher-afk"], config_afk);
+        assert_eq!(found["aw-watcher-web"], install_only);
+        assert_eq!(found["aw-watcher-input"], env_only);
 
-        // Reversed priority lets `low` win for the shared module.
-        let found = find_modules_in(&[low, high], &[]);
-        assert_eq!(found["aw-watcher-window"], low_window);
+        // When install_dir is promoted into config_paths ahead of config_dir, it wins.
+        let found = discover_unix_modules(&[install_dir, config_dir], &[], &[env_dir], &[]);
+        assert_eq!(found["aw-watcher-window"], install_window);
 
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn windows_discovery_breaks_directory_cycles() {
-        use std::os::unix::fs::symlink;
-
         let dir = env::temp_dir().join(format!(
             "aw-tauri-win-discover-cycle-{}",
             std::process::id()
@@ -2024,11 +2051,28 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let watcher = root.join("aw-watcher-afk.exe");
         fs::write(&watcher, "").unwrap();
-        symlink(&root, root.join("aw-loop")).unwrap();
+        let loop_link = root.join("aw-loop");
 
-        let found = find_windows_modules_in(&[root], &[]);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &loop_link).unwrap();
+
+        #[cfg(windows)]
+        {
+            // NTFS directory junctions work without Administrator / Developer Mode.
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&loop_link)
+                .arg(&root)
+                .status()
+                .expect("failed to run cmd mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+
+        let found = find_windows_modules_in(std::slice::from_ref(&root), &[]);
         assert_eq!(found.get("aw-watcher-afk"), Some(&watcher));
 
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&loop_link);
         fs::remove_dir_all(&dir).unwrap();
     }
 
