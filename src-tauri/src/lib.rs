@@ -628,7 +628,7 @@ pub fn listen_for_lockfile() {
                         // One lock file write usually produces several events (Create, then
                         // Modify). The first one removes the file; treat NotFound on the rest as
                         // already handled rather than panicking and killing this thread.
-                        match remove_file(get_runtime_path().join(&lock_name)) {
+                        match remove_file(runtime_path.join(&lock_name)) {
                             Ok(()) => log::info!("Lock file detected"),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                             Err(e) => warn!("Failed to remove lock file: {e}"),

@@ -7,8 +7,12 @@
 //! any other profile (`research`, …) gets a sibling root `activitywatch-<p>`.
 //! Module segments (`aw-tauri`, …) do not change.
 
+#[cfg(not(target_os = "android"))]
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
+use std::sync::{Mutex, OnceLock};
 
 use crate::profile::{current_profile, DEFAULT_PROFILE, TESTING_PROFILE};
 
@@ -50,16 +54,57 @@ pub fn get_config_dir() -> Result<PathBuf, ()> {
 #[cfg(not(target_os = "android"))]
 const MODULE: &str = "aw-tauri";
 
+/// Ensures `dir` exists at most once per unique path in this process.
+///
+/// Only successful creations are remembered so transient errors (e.g. an
+/// unwritable parent) are never cached as permanent failures.
+#[cfg(not(target_os = "android"))]
+fn ensure_dir_once(dir: &Path) -> std::io::Result<()> {
+    static CREATED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let created = CREATED.get_or_init(|| Mutex::new(HashSet::new()));
+    if created
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(dir)
+    {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    created
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir.to_path_buf());
+    Ok(())
+}
+
+/// Resolves and creates `<root>/<appname>/aw-tauri` once per `(root, appname)`
+/// pair so repeated config/data/runtime path lookups avoid redundant
+/// `fs::create_dir_all` syscalls and migration checks.
+#[cfg(not(target_os = "android"))]
+fn cached_module_dir(root: PathBuf, appname: &str) -> PathBuf {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (root.clone(), appname.to_string());
+    if let Some(dir) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return dir.clone();
+    }
+    let dir = aw_server::dirs::module_dir(root, appname, MODULE);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, dir.clone());
+    dir
+}
+
 /// `<config root>/<appname>/aw-tauri`. `%LOCALAPPDATA%` on Windows (not
 /// Roaming), first moving over anything v0.14.0 put under Roaming, with
 /// aw-server-rust's resolver so aw-tauri and aw-server follow one rule: see
 /// `aw_server::dirs::module_dir` / `choose_module_dir`.
 #[cfg(not(target_os = "android"))]
 fn config_dir_in(appname: &str) -> Result<PathBuf, ()> {
-    Ok(aw_server::dirs::module_dir(
+    Ok(cached_module_dir(
         aw_server::dirs::user_config_root().ok_or(())?,
         appname,
-        MODULE,
     ))
 }
 
@@ -77,10 +122,9 @@ pub fn get_data_dir() -> Result<PathBuf, ()> {
 /// `<data root>/<appname>/aw-tauri`; Windows handling as in [`config_dir_in`].
 #[cfg(not(target_os = "android"))]
 fn data_dir_in(appname: &str) -> Result<PathBuf, ()> {
-    Ok(aw_server::dirs::module_dir(
+    Ok(cached_module_dir(
         aw_server::dirs::user_data_root().ok_or(())?,
         appname,
-        MODULE,
     ))
 }
 
@@ -103,7 +147,7 @@ pub fn get_log_dir() -> Result<PathBuf, ()> {
 /// run without a log file.
 #[cfg(not(target_os = "android"))]
 fn create_log_dir(dir: PathBuf) -> Result<PathBuf, ()> {
-    fs::create_dir_all(&dir).map_err(|e| {
+    ensure_dir_once(&dir).map_err(|e| {
         eprintln!("Unable to create log dir {}: {e}", dir.display());
     })?;
     Ok(dir)
@@ -168,7 +212,7 @@ pub fn get_runtime_dir() -> PathBuf {
     // Linux: use XDG_RUNTIME_DIR or fallback to cache dir
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         let dir = PathBuf::from(runtime_dir).join(appname()).join("aw-tauri");
-        if fs::create_dir_all(&dir).is_ok() {
+        if ensure_dir_once(&dir).is_ok() {
             return dir;
         }
     }
@@ -177,7 +221,7 @@ pub fn get_runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(appname())
         .join("aw-tauri");
-    let _ = fs::create_dir_all(&dir);
+    let _ = ensure_dir_once(&dir);
     dir
 }
 
@@ -507,6 +551,46 @@ mod tests {
 
         assert!(result.is_ok(), "create_log_dir panicked");
         assert!(result.unwrap().is_err());
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn ensure_dir_once_skips_repeat_creation_and_does_not_cache_errors() {
+        let scratch = scratch_dir("ensure-dir-once");
+
+        // Failed creation must not be cached: removing the blocker allows a later retry to succeed.
+        let blocker = scratch.join("blocked");
+        fs::write(&blocker, "file in the way").unwrap();
+        let blocked_target = blocker.join("sub");
+        assert!(ensure_dir_once(&blocked_target).is_err());
+        fs::remove_file(&blocker).unwrap();
+        ensure_dir_once(&blocked_target).unwrap();
+        assert!(blocked_target.is_dir());
+
+        // Successful creation is cached: a subsequent call returns Ok without re-creating.
+        let cached_target = scratch.join("cached");
+        ensure_dir_once(&cached_target).unwrap();
+        assert!(cached_target.is_dir());
+        fs::remove_dir(&cached_target).unwrap();
+        ensure_dir_once(&cached_target).unwrap();
+        assert!(
+            !cached_target.exists(),
+            "second ensure_dir_once call should hit the cache instead of re-running create_dir_all"
+        );
+
+        // cached_module_dir likewise caches per (root, appname) without re-creating on repeat lookups.
+        let app = format!("activitywatch-cache-test-{}", std::process::id());
+        let first = cached_module_dir(scratch.clone(), &app);
+        assert!(first.is_dir());
+        fs::remove_dir(&first).unwrap();
+        let second = cached_module_dir(scratch.clone(), &app);
+        assert_eq!(second, first);
+        assert!(
+            !first.exists(),
+            "second cached_module_dir call should hit the cache instead of re-running create_dir_all"
+        );
+
         let _ = fs::remove_dir_all(&scratch);
     }
 
