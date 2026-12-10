@@ -1144,11 +1144,13 @@ fn start_generic_module_thread(
 /// its custom args, so a module with unrelated custom args still finds a server on another
 /// port. The port goes first because custom args may hold a subcommand or a `--` terminator,
 /// after which an appended `--port` would be misread. A `--port` the user wrote into the
-/// custom args wins.
+/// custom args wins, but only before the first `--`: anything after it belongs to a wrapped
+/// program, not the module.
 fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
     let custom = custom_args.unwrap_or_default();
     let has_port = custom
         .iter()
+        .take_while(|a| *a != "--")
         .any(|a| a == "--port" || a.starts_with("--port="));
     let mut args = Vec::with_capacity(custom.len() + 2);
     if server_port != 5600 && !has_port {
@@ -1709,6 +1711,16 @@ mod tests {
         for explicit in [vec!["--port", "5700"], vec!["--port=5700"]] {
             let explicit: Vec<String> = explicit.into_iter().map(String::from).collect();
             assert_eq!(generic_module_args(Some(&explicit), 5611), explicit);
+        }
+        // A `--port` after `--` belongs to the wrapped program, so the module still gets ours.
+        for wrapped in [
+            vec!["--", "some-cmd", "--port", "8080"],
+            vec!["--", "some-cmd", "--port=8080"],
+        ] {
+            let wrapped: Vec<String> = wrapped.into_iter().map(String::from).collect();
+            let mut expected = vec!["--port".to_string(), "5611".to_string()];
+            expected.extend(wrapped.iter().cloned());
+            assert_eq!(generic_module_args(Some(&wrapped), 5611), expected);
         }
     }
 
