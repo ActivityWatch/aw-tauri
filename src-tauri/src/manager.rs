@@ -105,6 +105,17 @@ struct Module {
     args: Option<Vec<String>>,
 }
 
+impl Module {
+    /// A manual start or stop supersedes a crash worker's exhausted-retry decision.
+    fn stop_after_restart_limit(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.pending_shutdown {
+            return false;
+        }
+        self.pending_shutdown = true;
+        true
+    }
+}
+
 /// Tray menu ID for the "Enable notifications" toggle.
 pub(crate) const NOTIFY_TOGGLE_ID: &str = "notify_toggle";
 
@@ -188,7 +199,11 @@ impl ManagerState {
             module.pid = Some(pid);
             module.started_at = Some(Instant::now());
             module.args = args;
-            module.pending_shutdown = false;
+            // Quit or Stop may have arrived after the spawn request but before this
+            // Started message. Now that we have its pid, finish that pending stop.
+            if module.pending_shutdown {
+                self.stop_module(name);
+            }
         } else {
             warn!("Started unknown module {name}, not in discovered set");
         }
@@ -225,6 +240,9 @@ impl ManagerState {
         if !self.is_module_running(name) {
             if let Some(module) = self.modules.get_mut(name) {
                 module.generation += 1;
+                // Clear a previous stop at the request, not at the async Started message:
+                // a stop issued while the spawn is in flight must remain in effect.
+                module.pending_shutdown = false;
                 // Fall back to the last known (or configured) args for this module, so manual
                 // tray restarts and post-crash restarts don't silently drop them (#131).
                 let effective_args = args.cloned().or_else(|| module.args.clone());
@@ -254,14 +272,12 @@ impl ManagerState {
             }
         }
     }
+    /// Stops every module, including pid-less ones: a module waiting out its crash-restart
+    /// backoff has no pid, and `stop_module` must mark it so the backoff thread doesn't
+    /// respawn it during shutdown. Only modules with a pid get a SIGTERM.
     pub fn stop_modules(&mut self) {
-        let running: Vec<String> = self
-            .modules
-            .iter()
-            .filter(|(_, module)| module.pid.is_some())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in running {
+        let names: Vec<String> = self.modules.keys().cloned().collect();
+        for name in names {
             self.stop_module(&name);
         }
     }
@@ -639,13 +655,55 @@ fn spawn_watchdog(parent: u32) -> std::io::Result<std::process::Child> {
         .spawn()
 }
 
-// Splits a configured args string, warning (and falling back to no args) on malformed shell
-// quoting instead of silently dropping the args without a diagnostic.
+// Splits a configured args string, warning (and falling back to no args) on malformed
+// quoting instead of silently dropping the args without a diagnostic. On Windows a backslash
+// is a path separator, not an escape, so POSIX splitting would turn `C:\Users\me` into
+// `C:Usersme` (#343).
 fn split_module_args(module_name: &str, args_str: &str) -> Vec<String> {
-    shell_words::split(args_str).unwrap_or_else(|e| {
+    let parsed = if cfg!(windows) {
+        split_args_literal_backslash(args_str)
+    } else {
+        shell_words::split(args_str).map_err(|e| e.to_string())
+    };
+    parsed.unwrap_or_else(|e| {
         warn!("Failed to parse args for module {module_name} ({args_str:?}): {e}");
         Vec::new()
     })
+}
+
+// Splits on whitespace, honouring single and double quotes, with backslashes kept literally.
+fn split_args_literal_backslash(args_str: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quote: Option<char> = None;
+    for c in args_str.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_arg = true;
+            }
+            None if c.is_whitespace() => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            None => {
+                current.push(c);
+                in_arg = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("missing closing quote".to_string());
+    }
+    if in_arg {
+        args.push(current);
+    }
+    Ok(args)
 }
 
 // Builds the baseline args used whenever a module is started without explicit args (manual
@@ -823,7 +881,7 @@ fn handle(
                     let was_recovery = state_guard
                         .modules
                         .get(&name)
-                        .is_some_and(|m| m.restart_count > 0);
+                        .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
                     state_guard.started_module(&name, pid, args);
                     if was_recovery {
                         // Module came back after a crash — update the open alert window in place.
@@ -839,7 +897,7 @@ fn handle(
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
                         thread::spawn(move || {
-                            let (should_restart, restart_info) = {
+                            let (should_restart, restart_info, generation) = {
                                 let state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
@@ -856,14 +914,14 @@ fn handle(
                                     // Exponential backoff: 2^(restart_count + 1) seconds
                                     // restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
                                     let delay_secs = 2u64.pow(restart_count + 1);
-                                    (true, Some((delay_secs, restart_count, generation)))
+                                    (true, Some((delay_secs, restart_count)), generation)
                                 } else {
-                                    (false, None)
+                                    (false, None, generation)
                                 }
                             };
 
                             if should_restart {
-                                if let Some((secs, restart_count, generation)) = restart_info {
+                                if let Some((secs, restart_count)) = restart_info {
                                     let attempt = restart_count + 1;
                                     // One log line per restart attempt (max 3 total with limit case).
                                     error!(
@@ -905,8 +963,11 @@ fn handle(
                                 let mut state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
-                                if let Some(module) = state_guard.modules.get_mut(&name_clone) {
-                                    module.pending_shutdown = true;
+                                let Some(module) = state_guard.modules.get_mut(&name_clone) else {
+                                    return;
+                                };
+                                if !module.stop_after_restart_limit(generation) {
+                                    return;
                                 }
                                 show_module_warning(
                                     &event_tx_for_restart,
@@ -1653,6 +1714,52 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn literal_backslash_split_keeps_windows_paths() {
+        assert_eq!(
+            split_args_literal_backslash(r"--dir C:\Users\me\x").unwrap(),
+            vec!["--dir".to_string(), r"C:\Users\me\x".to_string()]
+        );
+    }
+
+    #[test]
+    fn literal_backslash_split_honours_quotes() {
+        assert_eq!(
+            split_args_literal_backslash(r#"--dir "C:\Program Files\aw" --name 'a b' """#).unwrap(),
+            vec![
+                "--dir".to_string(),
+                r"C:\Program Files\aw".to_string(),
+                "--name".to_string(),
+                "a b".to_string(),
+                String::new(),
+            ]
+        );
+        assert!(split_args_literal_backslash(r#"--dir "C:\x"#).is_err());
+        assert!(split_args_literal_backslash("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn literal_backslash_split_migration_examples() {
+        // POSIX escapes are deliberately not interpreted on Windows.
+        assert_eq!(
+            split_args_literal_backslash(r"--name a\ b").unwrap(),
+            ["--name", r"a\", "b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--name "a b""#).unwrap(),
+            ["--name", "a b"]
+        );
+        assert_eq!(
+            split_args_literal_backslash(r#"--format '{"a": 1}' "#).unwrap(),
+            ["--format", r#"{"a": 1}"#]
+        );
+        // Adjacent quoted segments allow both quote types in the same argument.
+        assert_eq!(
+            split_args_literal_backslash(r#"'it'"'"'s "quoted"'"#).unwrap(),
+            [r#"it's "quoted""#]
+        );
+    }
+
     fn state_with_module(
         name: &str,
         restart_count: u32,
@@ -1688,8 +1795,45 @@ mod tests {
     fn manual_start_resets_restart_count() {
         let mut state = state_with_module("aw-watcher", 3, None);
         state.stopped_module("aw-watcher", 1234);
+        state.stop_module("aw-watcher");
         assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
         assert_eq!(state.modules["aw-watcher"].restart_count, 0);
+        assert!(!state.modules["aw-watcher"].pending_shutdown);
+    }
+
+    #[test]
+    fn stale_restart_limit_does_not_cancel_manual_start() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        // The crash worker snapshots its generation, then releases the manager lock.
+        let generation = state.modules["aw-watcher"].generation;
+        assert_eq!(state.handle_system_click("aw-watcher"), Some(true));
+
+        // The old worker resumes after the fresh start request but before Started.
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(!module.stop_after_restart_limit(generation));
+        assert!(!module.pending_shutdown);
+        assert_eq!(module.restart_count, 0);
+    }
+
+    #[test]
+    fn restart_limit_does_not_warn_after_stop() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        let generation = state.modules["aw-watcher"].generation;
+        state.stop_modules();
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(!module.stop_after_restart_limit(generation));
+        assert!(module.pending_shutdown);
+    }
+
+    #[test]
+    fn restart_limit_stops_current_generation() {
+        let mut state = state_with_module("aw-watcher", 3, None);
+        state.stopped_module("aw-watcher", 1234);
+        let module = state.modules.get_mut("aw-watcher").unwrap();
+        assert!(module.stop_after_restart_limit(module.generation));
+        assert!(module.pending_shutdown);
     }
 
     #[test]
@@ -1718,6 +1862,45 @@ mod tests {
             autostart_names(&["aw-awatcher"], false, true),
             ["aw-awatcher"]
         );
+    }
+
+    #[test]
+    fn stop_modules_marks_pidless_module_in_backoff() {
+        // A crashed module waiting out its restart backoff has no pid. Quit must still
+        // mark it, or the backoff thread wakes and respawns it during shutdown.
+        let mut state = state_with_module("aw-watcher", 2, None);
+        state.modules.get_mut("aw-watcher").unwrap().pid = None;
+        state.stop_modules();
+        assert!(
+            state.modules["aw-watcher"].pending_shutdown,
+            "a module in crash backoff must not restart after quit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_modules_terminates_late_started_module() {
+        let mut state = state_with_module("aw-watcher", 2, None);
+        state.modules.get_mut("aw-watcher").unwrap().pid = None;
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+
+        // The spawn happened, but its Started message is still queued when Quit runs.
+        state.stop_modules();
+        state.started_module("aw-watcher", child.id(), None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.is_some(), "late-started module survived shutdown");
+        assert!(state.modules["aw-watcher"].pending_shutdown);
     }
 
     #[test]
