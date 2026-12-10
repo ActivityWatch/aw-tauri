@@ -48,18 +48,23 @@ fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::
     Ok(())
 }
 
-/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS
+/// Only names produced by `rotate_if_larger_than` (`<log_name>.<%Y-%m-%d_%H-%M-%S>.log`)
+/// count as rotated logs, so files a user saves next to them are never deleted.
+fn is_rotated_log_name(file_name: &str, log_name: &str) -> bool {
+    file_name
+        .strip_prefix(log_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|stamp| {
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").is_ok()
+        })
+}
+
+/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS.
 fn cleanup_old_logs(log_dir: &std::path::Path, log_name: &str) -> Result<(), std::io::Error> {
     let mut rotated_logs: Vec<_> = fs::read_dir(log_dir)?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("{}.", log_name))
-                && entry.file_name().to_string_lossy().ends_with(".log")
-                && entry.file_name().to_string_lossy() != format!("{}.log", log_name)
-        })
+        .filter(|entry| is_rotated_log_name(&entry.file_name().to_string_lossy(), log_name))
         .collect();
 
     // Sort by modification time (newest first)
@@ -440,5 +445,60 @@ mod tests {
         assert!(passes("rocket::server", log::Level::Warn, true));
         assert!(passes("aw_tauri_lib", log::Level::Debug, true));
         assert!(passes("aw_server::endpoints", log::Level::Info, true));
+    }
+
+    #[test]
+    fn rotated_log_name_requires_rotation_timestamp() {
+        assert!(is_rotated_log_name(
+            "aw-tauri.2026-01-02_03-04-05.log",
+            "aw-tauri"
+        ));
+        assert!(!is_rotated_log_name("aw-tauri.log", "aw-tauri"));
+        assert!(!is_rotated_log_name("aw-tauri.bugreport.log", "aw-tauri"));
+        assert!(!is_rotated_log_name("aw-tauri.2026-01-02.log", "aw-tauri"));
+        assert!(!is_rotated_log_name(
+            "aw-tauri-x.2026-01-02_03-04-05.log",
+            "aw-tauri"
+        ));
+    }
+
+    #[test]
+    fn cleanup_keeps_user_saved_logs() {
+        let dir = std::env::temp_dir().join(format!("aw-tauri-cleanup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("aw-tauri.bugreport.log");
+        fs::write(&keep, "user saved").unwrap();
+        let oldest =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&keep)
+            .unwrap()
+            .set_modified(oldest)
+            .unwrap();
+        for i in 0..=MAX_ROTATED_LOGS {
+            let path = dir.join(format!("aw-tauri.2026-01-{:02}_00-00-00.log", i + 1));
+            fs::write(&path, "x").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(oldest + std::time::Duration::from_secs((i as u64 + 1) * 10))
+                .unwrap();
+        }
+
+        cleanup_old_logs(&dir, "aw-tauri").unwrap();
+
+        assert!(keep.exists());
+        // The oldest rotated log is pruned; the newest MAX_ROTATED_LOGS remain.
+        assert!(!dir.join("aw-tauri.2026-01-01_00-00-00.log").exists());
+        let rotated = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_rotated_log_name(&e.file_name().to_string_lossy(), "aw-tauri"))
+            .count();
+        assert_eq!(rotated, MAX_ROTATED_LOGS);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
