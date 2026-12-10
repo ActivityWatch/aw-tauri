@@ -20,8 +20,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-    - name: Set up Rust nightly
-      uses: dtolnay/rust-toolchain@nightly
+    - name: Set up Rust stable
+      uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt
     - name: Check formatting

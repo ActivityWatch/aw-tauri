@@ -48,7 +48,7 @@ jobs:
           path: |
             aw-webui/dist
             src-tauri/icons
-          retention-days: 1
+          retention-days: 7
 
   release:
     needs: prebuild
