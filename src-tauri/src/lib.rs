@@ -2488,8 +2488,9 @@ mod tests {
             "https://activitywatch.net/",
             "http://localhost:9999/",
             "http://127.0.0.1:9999/",
-            "http://localhost.example.com/help",
-            "http://localhost@evil.example/help",
+            // Match scheme and port so these exercise the host check itself.
+            "http://localhost.example.com:5600/help",
+            "http://localhost@evil.example:5600/help",
             "https://localhost:5600/",
             // Not covered by the capability or the click interceptor.
             "http://[::1]:5600/",
