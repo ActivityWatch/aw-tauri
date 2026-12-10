@@ -28,11 +28,34 @@ enum MiniEvent {
     Manager(manager::ManagerEvent),
     /// Rocket shut down cleanly, e.g. on SIGTERM.
     ServerStopped,
-    ServerFailed(String),
+    ServerFailed {
+        title: &'static str,
+        message: String,
+    },
+}
+
+impl MiniEvent {
+    fn server_task_failed(join_error: tauri::Error) -> Self {
+        let failure = crate::server_error::StartupError::from(format!(
+            "ActivityWatch server stopped unexpectedly: {join_error}"
+        ));
+        Self::ServerFailed {
+            title: failure.notification_title(),
+            message: failure.to_string(),
+        }
+    }
 }
 
 pub fn run() {
     let cli_args = crate::get_cli_args();
+
+    // Pick the notification sender up front. Otherwise notify-rust resolves one on the first
+    // notification by running an AppleScript lookup for an app named "use_default", on the main
+    // thread, which can spin at full CPU indefinitely and freeze the tray.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = notify_rust::set_application(MACOS_BUNDLE_ID) {
+        warn!("Failed to set notification sender to {MACOS_BUNDLE_ID}: {e}");
+    }
 
     let user_config = crate::get_config();
 
@@ -42,6 +65,9 @@ pub fn run() {
             Err(message) => {
                 error!("{}", message);
                 eprintln!("{}", message);
+                if message.is_port_conflict() {
+                    show_notification("ActivityWatch could not start", &message.to_string());
+                }
                 std::process::exit(1);
             }
         };
@@ -53,14 +79,6 @@ pub fn run() {
         aw_server::endpoints::build_rocket(server_state, aw_config).launch(),
     );
     info!("{}", startup_message(&dashboard_url));
-
-    // Pick the notification sender up front. Otherwise notify-rust resolves one on the first
-    // notification by running an AppleScript lookup for an app named "use_default", on the main
-    // thread, which can spin at full CPU indefinitely and freeze the tray.
-    #[cfg(target_os = "macos")]
-    if let Err(e) = notify_rust::set_application(MACOS_BUNDLE_ID) {
-        warn!("Failed to set notification sender to {MACOS_BUNDLE_ID}: {e}");
-    }
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<MiniEvent>::with_user_event().build();
@@ -77,11 +95,15 @@ pub fn run() {
         match rocket_handle.await {
             Ok(Err(e)) => {
                 error!("Server exited with error: {e:?}");
-                let _ = server_proxy.send_event(MiniEvent::ServerFailed(format!("{e:?}")));
+                let failure = crate::server_error::StartupError::from_launch(server_port, &e);
+                let _ = server_proxy.send_event(MiniEvent::ServerFailed {
+                    title: failure.notification_title(),
+                    message: failure.to_string(),
+                });
             }
             Err(join_err) => {
                 error!("Rocket task panicked: {join_err:?}");
-                let _ = server_proxy.send_event(MiniEvent::ServerFailed(format!("{join_err:?}")));
+                let _ = server_proxy.send_event(MiniEvent::server_task_failed(join_err));
             }
             Ok(Ok(_)) => {
                 // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
@@ -173,8 +195,8 @@ pub fn run() {
                 crate::close_datastore(&notify_datastore);
                 *control_flow = ControlFlow::Exit;
             }
-            Event::UserEvent(MiniEvent::ServerFailed(msg)) => {
-                show_notification("ActivityWatch Error", &format!("Server failed: {msg}"));
+            Event::UserEvent(MiniEvent::ServerFailed { title, message }) => {
+                show_notification(title, &message);
                 if let Ok(mut state) = manager_state.lock() {
                     state.stop_modules();
                 }
@@ -372,7 +394,32 @@ fn show_notification(title: &str, message: &str) {
 
 #[cfg(test)]
 mod log_tests {
-    use super::startup_message;
+    use super::{startup_message, MiniEvent};
+
+    #[test]
+    fn server_task_failure_explains_that_tracking_stopped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let join_error = runtime.block_on(async {
+            tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async {
+                panic!("test server panic")
+            }))
+            .await
+            .unwrap_err()
+        });
+        let MiniEvent::ServerFailed { title, message } = MiniEvent::server_task_failed(join_error)
+        else {
+            panic!("task failure must produce a server failure notification");
+        };
+        assert_eq!(title, "ActivityWatch Error");
+        assert!(
+            message.starts_with("ActivityWatch server stopped unexpectedly: "),
+            "{message}"
+        );
+        assert!(message.contains("test server panic"), "{message}");
+    }
 
     #[test]
     fn startup_message_does_not_log_the_api_token() {
