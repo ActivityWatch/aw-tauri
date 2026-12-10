@@ -62,7 +62,16 @@ pub fn run() {
         warn!("Failed to set notification sender to {MACOS_BUNDLE_ID}: {e}");
     }
 
-    let event_loop = EventLoopBuilder::<MiniEvent>::with_user_event().build();
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<MiniEvent>::with_user_event().build();
+    // Mini mode skips the Tauri `.setup()` hook that sets the Accessory policy, and tao's
+    // event loop applies `Regular` when launching finishes, overriding `LSUIElement`. Without
+    // this the tray-only app gets a Dock icon (#336). Must be set before `run`.
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    }
     let server_proxy = event_loop.create_proxy();
     tauri::async_runtime::spawn(async move {
         match rocket_handle.await {
@@ -138,11 +147,13 @@ pub fn run() {
                         open_path(config_dir);
                     }
                     manager::SUPPORT_ID => open_url(manager::SUPPORT_URL),
-                    "log_folder" => {
-                        let log_path = crate::logging::get_log_path();
-                        let log_dir = log_path.parent().unwrap_or(&log_path);
-                        open_path(log_dir);
-                    }
+                    "log_folder" => match crate::logging::get_log_path() {
+                        Ok(log_path) => {
+                            let log_dir = log_path.parent().unwrap_or(&log_path);
+                            open_path(log_dir);
+                        }
+                        Err(e) => eprintln!("Failed to get log folder: {e}"),
+                    },
                     _ => {
                         if let Some(module_name) = id.strip_prefix("module:") {
                             manager::handle_module_menu_click(
