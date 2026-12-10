@@ -4,6 +4,7 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  workflow_dispatch:
 
 # One run per workflow and ref. On PRs a new push cancels the superseded run.
 # On master the running build finishes, and queued intermediates collapse to
@@ -13,20 +14,56 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  prebuild:
+    name: Prebuild webui and icons
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - name: Sync node version and setup cache
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            aw-webui/package-lock.json
+
+      - name: Install node dependencies
+        run: npm ci
+
+      - name: Prebuild
+        run: make prebuild
+
+      - name: Upload prebuild outputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: prebuild
+          path: |
+            aw-webui/dist
+            src-tauri/icons
+          retention-days: 1
+
   release:
+    needs: prebuild
+    # Skip heavy release bundling on draft PRs; keep ARM legs on push/schedule/workflow_dispatch.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: 'macos-latest'
-          - platform: 'ubuntu-22.04'
-          - platform: 'ubuntu-22.04-arm' # for Arm based linux.
-          - platform: 'windows-latest'
-          - platform: 'windows-11-arm' # for Windows ARM64
-            args: '--target aarch64-pc-windows-msvc --bundles msi'
+        include: >-
+          ${{ fromJson(github.event_name == 'pull_request' &&
+            '[{"platform":"macos-latest"},{"platform":"ubuntu-22.04"},{"platform":"windows-latest"}]' ||
+            '[{"platform":"macos-latest"},{"platform":"ubuntu-22.04"},{"platform":"ubuntu-22.04-arm"},{"platform":"windows-latest"},{"platform":"windows-11-arm","args":"--target aarch64-pc-windows-msvc --bundles msi"}]') }}
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 35
     env:
       HAS_TAURI_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
 
@@ -64,10 +101,12 @@ jobs:
           cache: 'npm'
 
       - name: Install node dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Prebuild
-        run: make prebuild
+      - name: Download prebuild outputs
+        uses: actions/download-artifact@v7
+        with:
+          name: prebuild
 
       # Runs on every platform: includes dirs::test_default_paths_are_pinned,
       # which guards where existing installs keep their data/config.
