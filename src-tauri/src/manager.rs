@@ -1409,6 +1409,21 @@ fn send_tauri_notification(title: &str, message: &str) {
     }
 }
 
+/// Combines discovery root tiers in priority order (earliest tier, and earliest entry within
+/// each tier, wins), deduplicating while keeping the highest-priority occurrence of each path.
+fn merge_discovery_roots(tiers: &[&[PathBuf]]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for tier in tiers {
+        for path in *tier {
+            if seen.insert(path.clone()) {
+                merged.push(path.clone());
+            }
+        }
+    }
+    merged
+}
+
 #[cfg(unix)]
 fn discover_modules() -> BTreeMap<String, PathBuf> {
     let excluded = [
@@ -1422,30 +1437,16 @@ fn discover_modules() -> BTreeMap<String, PathBuf> {
     ];
     let config = crate::get_config();
 
-    let path = env::var_os("PATH").unwrap_or_default();
-    let mut paths = env::split_paths(&path).collect::<Vec<_>>();
+    let env_paths: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    let install_paths = crate::dirs::get_install_discovery_paths();
 
-    // Always include install-relative paths at runtime (not only those snapshotted into
-    // config.toml on first run) so upgrades find bundled modules. Prepend so they beat PATH.
-    // Config discovery_paths are prepended after this and take higher priority.
-    for path in crate::dirs::get_install_discovery_paths() {
-        if !paths.contains(&path) {
-            paths.insert(0, path);
-        }
-    }
-
-    // check each path in discovery_paths and add it to the start of the paths list if it's not already there
-    for path in config.discovery_paths.iter() {
-        if !paths.contains(path) {
-            paths.insert(0, path.to_owned());
-        }
-    }
-
-    // Create new PATH-like string
-    let new_paths = env::join_paths(paths).unwrap_or_default();
-
-    // Search starting with PATH entries
-    let found_modules = find_modules_in(env::split_paths(&new_paths).collect(), &excluded);
+    let found_modules = discover_unix_modules(
+        &config.discovery_paths,
+        &install_paths,
+        &env_paths,
+        &excluded,
+    );
 
     debug!(
         "Discovered modules: {:?}",
@@ -1454,32 +1455,56 @@ fn discover_modules() -> BTreeMap<String, PathBuf> {
     found_modules
 }
 
-/// Searches `dirs_to_search`, and any `aw-*` subdirectories, for executable `aw-*` modules.
+/// Builds the prioritized Unix discovery root list and searches it for modules.
+///
+/// Split out from `discover_modules` so root merging and search can be tested together
+/// without mutating process-wide `PATH` or config state.
 #[cfg(unix)]
-pub(crate) fn find_modules_in(
-    mut dirs_to_search: Vec<PathBuf>,
+fn discover_unix_modules(
+    config_paths: &[PathBuf],
+    install_paths: &[PathBuf],
+    env_paths: &[PathBuf],
     excluded: &[&str],
 ) -> BTreeMap<String, PathBuf> {
+    // Always include install-relative paths at runtime (not only those snapshotted into
+    // config.toml on first run) so upgrades find bundled modules. Config discovery_paths
+    // outrank install-relative paths, which outrank PATH.
+    let paths = merge_discovery_roots(&[config_paths, install_paths, env_paths]);
+    find_modules_in(&paths, excluded)
+}
+
+/// Searches `roots` and their `aw-*` subdirectories for executable `aw-*` modules.
+///
+/// `roots` is in priority order: when two roots provide the same module, the one from
+/// the earlier root wins. Roots are searched in that order and the first find of a name
+/// is kept, so a directory reachable from several roots (e.g. via symlink or `$PATH`)
+/// is attributed to the highest-priority one.
+#[cfg(unix)]
+pub(crate) fn find_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<String, PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
     let mut found_modules = BTreeMap::new();
     // Use (device, inode) pairs for cycle detection (works across filesystems)
     let mut visited_inodes = HashSet::new();
 
-    // Process directories in depth-first order
-    while let Some(dir) = dirs_to_search.pop() {
-        // Use (device, inode) tuple to detect cycles (works across different filesystems)
-        if let Ok(metadata) = fs::metadata(&dir) {
-            let id = (metadata.dev(), metadata.ino());
-            if !visited_inodes.insert(id) {
-                continue; // Already visited this directory
+    for root in roots {
+        // Depth-first within each root
+        let mut dirs_to_search = vec![root.clone()];
+        while let Some(dir) = dirs_to_search.pop() {
+            // Use (device, inode) tuple to detect cycles (works across different filesystems)
+            if let Ok(metadata) = fs::metadata(&dir) {
+                let id = (metadata.dev(), metadata.ino());
+                if !visited_inodes.insert(id) {
+                    continue; // Already visited this directory
+                }
+            } else {
+                continue; // Can't access directory
             }
-        } else {
-            continue; // Can't access directory
-        }
 
-        // Look for aw-* executables in this directory
-        if let Ok(entries) = fs::read_dir(&dir) {
+            // Look for aw-* executables in this directory
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.filter_map(Result::ok) {
                 // Filter by name before touching metadata: PATH holds thousands of entries and
                 // only a handful are aw-*, so this skips a stat call for almost all of them.
@@ -1511,7 +1536,7 @@ pub(crate) fn find_modules_in(
                     // Check if executable
                     let is_executable = metadata.permissions().mode() & 0o111 != 0;
                     if is_executable {
-                        found_modules.insert(file_name, path);
+                        found_modules.entry(file_name).or_insert(path);
                     }
                 }
             }
@@ -1533,25 +1558,16 @@ fn discover_modules() -> BTreeMap<String, PathBuf> {
     ];
     let config = crate::get_config();
 
-    let path = env::var_os("PATH").unwrap_or_default();
-    let mut paths = env::split_paths(&path).collect::<Vec<_>>();
-
-    // check each path in discovery_paths and add it to the start of the paths list if it's not already there
-    for path in config.discovery_paths.iter() {
-        if !paths.contains(path) {
-            paths.insert(0, path.to_owned());
-        }
-    }
+    let env_paths: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    let install_paths = crate::dirs::get_install_discovery_paths();
 
     // Always include install-relative paths at runtime (see unix discover_modules),
     // and give them the highest priority. Otherwise a same-named watcher in another
     // discovery path wins over the one bundled with this aw-tauri, e.g. a stale
     // classic (aw-qt) install in Programs\ActivityWatch, which is in the default
     // discovery_paths (and in every config.toml written on first run).
-    for path in crate::dirs::get_install_discovery_paths() {
-        paths.retain(|p| p != &path);
-        paths.insert(0, path);
-    }
+    let paths = merge_discovery_roots(&[&install_paths, &config.discovery_paths, &env_paths]);
 
     find_windows_modules_in(&paths, &excluded)
 }
@@ -1572,8 +1588,10 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
         // Depth-first within each root
         let mut dirs_to_search = vec![root.clone()];
         while let Some(dir) = dirs_to_search.pop() {
-            // Skip if already visited (from this or a higher-priority root)
-            if !visited_dirs.insert(dir.clone()) {
+            // Canonicalize for cycle detection and deduplication so directory junctions/symlinks,
+            // mixed slash styles, and case differences don't loop or re-scan.
+            let visit_key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !visited_dirs.insert(visit_key) {
                 continue;
             }
 
@@ -1943,12 +1961,118 @@ mod tests {
         symlink(dir.join("missing"), bin.join("aw-broken")).unwrap();
         symlink(&nested, bin.join("aw-linked-dir")).unwrap();
 
-        let found = find_modules_in(vec![bin], &[]);
+        let found = find_modules_in(&[bin], &[]);
         assert_eq!(
             found.keys().map(String::as_str).collect::<Vec<_>>(),
             ["aw-good", "aw-nested"]
         );
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merge_discovery_roots_preserves_order_and_promotes_duplicates() {
+        let p = PathBuf::from;
+        let tier1 = vec![p("/first/a"), p("/first/b")];
+        let tier2 = vec![p("/second/a"), p("/second/b"), p("/first/a")];
+        let env_path = vec![p("/first/b"), p("/env/only"), p("/second/a")];
+
+        let merged = merge_discovery_roots(&[&tier1, &tier2, &env_path]);
+        assert_eq!(
+            merged,
+            vec![
+                p("/first/a"),
+                p("/first/b"),
+                p("/second/a"),
+                p("/second/b"),
+                p("/env/only"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_unix_modules_preserves_priority_and_handles_colons() {
+        let dir = env::temp_dir().join(format!(
+            "aw-tauri-discover-priority-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let config_dir = dir.join("dir:with:colons");
+        let install_dir = dir.join("install");
+        let env_dir = dir.join("path");
+        let config_sub = config_dir.join("aw-watcher-window");
+        fs::create_dir_all(&config_sub).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&env_dir).unwrap();
+
+        let make = |path: PathBuf| {
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let config_window = make(config_sub.join("aw-watcher-window"));
+        let config_afk = make(config_dir.join("aw-watcher-afk"));
+        let install_window = make(install_dir.join("aw-watcher-window"));
+        let install_only = make(install_dir.join("aw-watcher-web"));
+        let _env_window = make(env_dir.join("aw-watcher-window"));
+        let env_only = make(env_dir.join("aw-watcher-input"));
+
+        // Exercise the full root-building + search path: a colon in a configured root
+        // must not break discovery, config > install > PATH must hold, and a config
+        // subdir also present on PATH must stay at config priority.
+        let found = discover_unix_modules(
+            std::slice::from_ref(&config_dir),
+            std::slice::from_ref(&install_dir),
+            &[env_dir.clone(), config_sub.clone()],
+            &[],
+        );
+        assert_eq!(found["aw-watcher-window"], config_window);
+        assert_eq!(found["aw-watcher-afk"], config_afk);
+        assert_eq!(found["aw-watcher-web"], install_only);
+        assert_eq!(found["aw-watcher-input"], env_only);
+
+        // When install_dir is promoted into config_paths ahead of config_dir, it wins.
+        let found = discover_unix_modules(&[install_dir, config_dir], &[], &[env_dir], &[]);
+        assert_eq!(found["aw-watcher-window"], install_window);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn windows_discovery_breaks_directory_cycles() {
+        let dir = env::temp_dir().join(format!(
+            "aw-tauri-win-discover-cycle-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("aw-root");
+        fs::create_dir_all(&root).unwrap();
+        let watcher = root.join("aw-watcher-afk.exe");
+        fs::write(&watcher, "").unwrap();
+        let loop_link = root.join("aw-loop");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &loop_link).unwrap();
+
+        #[cfg(windows)]
+        {
+            // NTFS directory junctions work without Administrator / Developer Mode.
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&loop_link)
+                .arg(&root)
+                .status()
+                .expect("failed to run cmd mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+
+        let found = find_windows_modules_in(std::slice::from_ref(&root), &[]);
+        assert_eq!(found.get("aw-watcher-afk"), Some(&watcher));
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&loop_link);
         fs::remove_dir_all(&dir).unwrap();
     }
 
