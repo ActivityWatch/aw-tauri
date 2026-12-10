@@ -571,6 +571,12 @@ fn update_prompt_body(version: &str, notes: Option<&str>) -> String {
     ))
 }
 
+/// Text for the "Export saved" dialog. The filename is chosen by the page (aw-webui puts
+/// the bucket id in it), so it is untrusted input for the dialog.
+fn export_saved_dialog_text(success: bool, path: Option<&std::path::Path>) -> Option<String> {
+    downloads::saved_message(success, path).map(dialog_text)
+}
+
 /// Make dynamic text safe for a message dialog. rfd converts the description to a
 /// `CString` with `.unwrap()`, so drop interior NULs. Its GTK3 backend (built for Linux and
 /// the BSDs, mirroring rfd's own target list) also hands the description to
@@ -1579,7 +1585,7 @@ pub fn run() {
                             // before, killed the process before the dialog ever appeared.
                             error!("{message}");
                             app.dialog()
-                                .message(message)
+                                .message(dialog_text(message))
                                 .kind(MessageDialogKind::Error)
                                 .title("Error")
                                 .show(|_| std::process::exit(1));
@@ -1637,7 +1643,7 @@ pub fn run() {
                                 Err(error) => {
                                     warn!("Cannot save download: {error}");
                                     webview.app_handle().dialog()
-                                        .message(format!("Cannot save export to Downloads: {error}"))
+                                        .message(dialog_text(format!("Cannot save export to Downloads: {error}")))
                                         .kind(MessageDialogKind::Error)
                                         .title("Export failed")
                                         .show(|_| {});
@@ -1647,7 +1653,7 @@ pub fn run() {
                         }
                         tauri::webview::DownloadEvent::Finished { path, success, .. } => {
                             info!("Download finished: success={success} path={path:?}");
-                            if let Some(message) = downloads::saved_message(success, path.as_deref()) {
+                            if let Some(message) = export_saved_dialog_text(success, path.as_deref()) {
                                 webview.app_handle().dialog()
                                     .message(message)
                                     .kind(MessageDialogKind::Info)
@@ -1949,9 +1955,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        already_running_message, build_dashboard_url, default_linux_modules, load_existing_config,
-        open_external_with, parse_config_bytes, rejected_launch_message, update_prompt_body,
-        UserConfig,
+        already_running_message, build_dashboard_url, default_linux_modules,
+        export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
+        rejected_launch_message, update_prompt_body, UserConfig,
     };
 
     #[test]
@@ -2400,6 +2406,21 @@ mod tests {
     /// rfd's GTK3 backend passes the dialog description to
     /// `gtk_message_dialog_format_secondary_text` as the printf format string, so a `%s`
     /// in release notes reads garbage off the stack (and `%n` writes through it).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    #[test]
+    fn export_saved_dialog_escapes_printf_directives_in_the_filename() {
+        let path = std::path::Path::new("/home/u/Downloads/aw-bucket-export-x%s%n.json");
+        let body = export_saved_dialog_text(true, Some(path)).unwrap();
+        assert!(body.contains("x%%s%%n.json"), "{body}");
+        assert!(!body.replace("%%", "").contains('%'), "{body}");
+    }
+
     #[cfg(any(
         target_os = "linux",
         target_os = "freebsd",

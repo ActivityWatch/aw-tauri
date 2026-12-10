@@ -530,9 +530,9 @@ fn report_failure(app: &AppHandle, message: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
     app.dialog()
-        .message(format!(
+        .message(crate::dialog_text(format!(
             "Could not change the start-at-login setting.\n\n{message}"
-        ))
+        )))
         .kind(MessageDialogKind::Error)
         .title("Autostart")
         .show(|_| {});
