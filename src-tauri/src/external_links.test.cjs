@@ -62,6 +62,14 @@ function click(target) {
 assert.deepEqual(click(element('A', { href: 'blob:http://localhost:5600/synthetic', download: '' })), { prevented: false, calls: 0 });
 assert.deepEqual(click(element('A', { href: 'blob:http://localhost:5600/plain' })), { prevented: true, calls: 1 });
 assert.deepEqual(click(element('A', { href: 'http://localhost:5600/#/buckets' })), { prevented: false, calls: 0 });
+// HTTPS on the dashboard port is external: the Rust navigation guard only permits HTTP.
+for (const host of ['localhost', '127.0.0.1']) {
+  const href = `https://${host}:5600/`;
+  assert.deepEqual(click(element('A', { href })), { prevented: true, calls: 1 });
+  assert.equal(calls[0].command, 'open_external');
+  assert.equal(calls[0].args.url, href);
+  assert.deepEqual(click(element('A', { href: `http://${host}:5600/` })), { prevented: false, calls: 0 });
+}
 assert.deepEqual(click(element('A', { href: '#/buckets' })), { prevented: false, calls: 0 });
 assert.deepEqual(click(element('A', { href: 'https://activitywatch.net/' })), { prevented: true, calls: 1 });
 assert.deepEqual(click(element('A', { href: 'mailto:test@example.org' })), { prevented: true, calls: 1 });

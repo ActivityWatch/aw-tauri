@@ -1762,13 +1762,13 @@ pub fn run() {
                         // javascript: pseudo-links are not real navigation targets; let
                         // the page's own handlers run instead of handing them to the OS opener.
                         if (url.protocol === 'javascript:') { return; }
-                        // Only exact local hosts at the dashboard's port stay here. Parsed
+                        // Only exact local hosts at the HTTP dashboard's port stay here. Parsed
                         // hosts, not a URL prefix: localhost.example.com and
                         // localhost@evil.example are external. Parsed port too: no other
                         // local service is reachable from a dashboard link, so a stray
                         // http://localhost:9999/ belongs in the browser.
                         var effectivePort = url.port || (url.protocol === 'https:' ? '443' : '80');
-                        var localHttp = (url.protocol === 'http:' || url.protocol === 'https:') &&
+                        var localHttp = url.protocol === 'http:' &&
                             (url.hostname === 'localhost' || url.hostname === '127.0.0.1') &&
                             effectivePort === '__AW_DASHBOARD_PORT__';
                         if (!localHttp && url.protocol !== 'tauri:' && url.protocol !== 'about:') {
