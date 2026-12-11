@@ -1051,12 +1051,7 @@ fn start_generic_module_thread(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
-        // Use custom args if provided, otherwise only pass port arg if it's not the default (5600)
-        if let Some(ref args) = custom_args {
-            command.args(args);
-        } else if server_port != 5600 {
-            command.args(["--port", server_port.to_string().as_str()]);
-        }
+        command.args(generic_module_args(custom_args.as_deref(), server_port));
 
         // Set creation flags on Windows to hide console window
         #[cfg(windows)]
@@ -1143,6 +1138,25 @@ fn start_generic_module_thread(
         })
         .expect("Failed to send module stopped message");
     });
+}
+
+/// Arguments for a generic module: the server port when that is not the default (5600), then
+/// its custom args, so a module with unrelated custom args still finds a server on another
+/// port. The port goes first because custom args may hold a subcommand or a `--` terminator,
+/// after which an appended `--port` would be misread. A `--port` the user wrote into the
+/// custom args wins.
+fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
+    let custom = custom_args.unwrap_or_default();
+    let has_port = custom
+        .iter()
+        .any(|a| a == "--port" || a.starts_with("--port="));
+    let mut args = Vec::with_capacity(custom.len() + 2);
+    if server_port != 5600 && !has_port {
+        args.push("--port".to_string());
+        args.push(server_port.to_string());
+    }
+    args.extend_from_slice(custom);
+    args
 }
 
 fn start_notify_module_thread(
@@ -1663,6 +1677,41 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_module_args_add_the_server_port_before_custom_args() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5611),
+            ["--port", "5611", "--poll-interval", "30"]
+        );
+        assert_eq!(generic_module_args(None, 5611), ["--port", "5611"]);
+        // A subcommand and a `--` terminator stay after the port, so they still parse.
+        let sub = vec!["daemon".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&sub), 5611),
+            ["--port", "5611", "daemon"]
+        );
+        let terminated = vec!["--".to_string(), "x".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&terminated), 5611),
+            ["--port", "5611", "--", "x"]
+        );
+    }
+
+    #[test]
+    fn generic_module_args_leave_the_default_port_and_explicit_ports_alone() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5600),
+            ["--poll-interval", "30"]
+        );
+        assert!(generic_module_args(None, 5600).is_empty());
+        for explicit in [vec!["--port", "5700"], vec!["--port=5700"]] {
+            let explicit: Vec<String> = explicit.into_iter().map(String::from).collect();
+            assert_eq!(generic_module_args(Some(&explicit), 5611), explicit);
+        }
+    }
+
     use super::*;
 
     #[test]
