@@ -148,15 +148,18 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
     // Build the final dispatcher
     // Sanitize before the timestamp/level formatter, rather than replacing that formatter.
     with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
-        .chain(
-            base_config.chain(fern::Dispatch::new().level(LevelFilter::Info).chain(
-                split_server_output(file.into(), server_file.map(Into::into)),
-            )),
-        )
+        .chain(base_config.chain(file_output(file.into(), server_file.map(Into::into))))
         .apply()?;
 
     log::info!("Logging initialized");
     Ok(())
+}
+
+/// The log files: capped at Info, with embedded-server records split off when `server` is given.
+fn file_output(app: fern::Output, server: Option<fern::Output>) -> fern::Dispatch {
+    fern::Dispatch::new()
+        .level(LevelFilter::Info)
+        .chain(split_server_output(app, server))
 }
 
 /// Send embedded-server records to `server`, everything else to `app`. Without a server output,
@@ -200,12 +203,13 @@ fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern
         // Set specific log levels for modules - only show our own code
         .level_for("aw_tauri", LevelFilter::Debug)
         .level_for("aw_tauri_lib", logging_level);
-    // The embedded server logs at the same level as aw-server-rust run on its own (Info), so its
-    // warnings (failed imports, rejected events) reach its log instead of being dropped.
+    // The embedded server logs at Info, like aw-server-rust run on its own, so its warnings
+    // (failed imports, rejected events) reach its log instead of being dropped. Info, not
+    // `logging_level`: `file_output` caps the files at Info, so Debug would never reach them.
     SERVER_CRATES
         .iter()
         .fold(dispatch, |dispatch, krate| {
-            dispatch.level_for(*krate, logging_level)
+            dispatch.level_for(*krate, LevelFilter::Info)
         })
         // Rocket logs every request line, query included, at Info. The dashboard is first loaded
         // with `?token=<api key>`, so cap Rocket at Warn without raising the normal Error level (#340).
@@ -405,49 +409,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn embedded_server_warnings_are_logged_by_default() {
-        // These were filtered at Error, so failed imports left nothing in any log (#1610).
-        assert!(passes(
-            "aw_server::endpoints::import",
-            log::Level::Warn,
-            false
-        ));
-        assert!(passes("aw_server", log::Level::Info, false));
-        assert!(passes("aw_datastore::worker", log::Level::Info, false));
-        assert!(!passes("aw_server", log::Level::Debug, false));
-        assert!(passes("aw_server", log::Level::Debug, true));
-        // Other crates stay quiet.
-        assert!(!passes("tao::platform_impl", log::Level::Warn, false));
+    /// A record through the same chain `setup_logging` builds: level filters, then `file_output`.
+    /// Returns what reached (aw-tauri.log, aw-server-rust.log).
+    fn route(
+        server_log: bool,
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+    ) -> (Option<String>, Option<String>) {
+        let (app_tx, app_rx) = std::sync::mpsc::channel::<String>();
+        let (server_tx, server_rx) = std::sync::mpsc::channel::<String>();
+        let server_output = server_log.then(|| fern::Output::from(server_tx));
+        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, false)
+            .chain(file_output(app_tx.into(), server_output))
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target(target)
+                .level(level)
+                .args(format_args!("hello"))
+                .build(),
+        );
+        (app_rx.try_recv().ok(), server_rx.try_recv().ok())
     }
 
     #[test]
-    fn server_records_go_to_the_server_log() {
-        fn route(server: bool, target: &str) -> (Option<String>, Option<String>) {
-            let (app_tx, app_rx) = std::sync::mpsc::channel::<String>();
-            let (server_tx, server_rx) = std::sync::mpsc::channel::<String>();
-            let server_output = server.then(|| fern::Output::from(server_tx));
-            let (_, logger) = split_server_output(app_tx.into(), server_output).into_log();
-            logger.log(
-                &log::Record::builder()
-                    .target(target)
-                    .level(log::Level::Warn)
-                    .args(format_args!("hello"))
-                    .build(),
+    fn embedded_server_warnings_reach_the_server_log() {
+        // These were filtered at Error, so failed imports left nothing in any log (#1610).
+        for aw_debug in [false, true] {
+            for (target, level) in [
+                ("aw_server::endpoints::import", log::Level::Warn),
+                ("aw_server", log::Level::Info),
+                ("aw_datastore::worker", log::Level::Info),
+            ] {
+                assert_eq!(
+                    route(true, target, level, aw_debug),
+                    (None, Some("hello\n".into())),
+                    "{target} {level} debug={aw_debug}"
+                );
+            }
+            // The files are capped at Info, so server Debug never reaches either file.
+            assert_eq!(
+                route(true, "aw_server", log::Level::Debug, aw_debug),
+                (None, None)
             );
-            (app_rx.try_recv().ok(), server_rx.try_recv().ok())
         }
+        // Other crates stay quiet.
+        assert_eq!(
+            route(true, "tao::platform_impl", log::Level::Warn, false),
+            (None, None)
+        );
+    }
 
-        let (app, server) = route(true, "aw_server::endpoints::import");
-        assert!(app.is_none());
-        assert!(server.is_some());
-        let (app, server) = route(true, "aw_tauri_lib::manager");
-        assert!(app.is_some());
-        assert!(server.is_none());
-        // Without a server log, the server's records fall back to aw-tauri.log.
-        let (app, server) = route(false, "aw_server::endpoints::import");
-        assert!(app.is_some());
-        assert!(server.is_none());
+    #[test]
+    fn app_records_stay_in_the_app_log() {
+        assert_eq!(
+            route(true, "aw_tauri_lib::manager", log::Level::Warn, false),
+            (Some("hello\n".into()), None)
+        );
+    }
+
+    #[test]
+    fn server_records_fall_back_to_the_app_log() {
+        // Without a server log, the server's records go to aw-tauri.log rather than nowhere.
+        assert_eq!(
+            route(
+                false,
+                "aw_server::endpoints::import",
+                log::Level::Warn,
+                false
+            ),
+            (Some("hello\n".into()), None)
+        );
     }
 
     #[test]
