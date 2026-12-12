@@ -12,7 +12,8 @@ const SERVER_LOG_NAME: &str = "aw-server-rust.log";
 
 /// Log targets of the embedded aw-server-rust. aw-qt runs the server as its own process, which
 /// writes its own log; aw-tauri runs it in-process, so its records need routing to a file of their
-/// own (ActivityWatch/activitywatch#1610). `_` and `launch_` are Rocket's request/launch targets.
+/// own (ActivityWatch/activitywatch#1610). Rocket's indented targets are module-qualified too
+/// (for example `rocket::server::_` and `rocket::launch::_`).
 const SERVER_CRATES: &[&str] = &[
     "aw_server",
     "aw_datastore",
@@ -20,7 +21,7 @@ const SERVER_CRATES: &[&str] = &[
     "aw_transform",
     "aw_models",
 ];
-const SERVER_EXTRA_TARGETS: &[&str] = &["rocket", "rocket_cors", "_", "launch_"];
+const SERVER_EXTRA_TARGETS: &[&str] = &["rocket", "rocket_cors"];
 
 fn is_server_target(target: &str) -> bool {
     SERVER_CRATES
@@ -392,8 +393,7 @@ mod tests {
             "aw_datastore::worker",
             "aw_query::functions",
             "rocket::server::_",
-            "_",
-            "launch_",
+            "rocket::launch::_",
         ] {
             assert!(is_server_target(target), "{target}");
         }
@@ -402,6 +402,8 @@ mod tests {
             "aw_tauri",
             "aw_serverx",
             "aw_server_extra::x",
+            "_",
+            "launch_",
             "tao",
             "",
         ] {
@@ -448,7 +450,7 @@ mod tests {
                     "{target} {level} debug={aw_debug}"
                 );
             }
-            // The files are capped at Info, so server Debug never reaches either file.
+            // Server crates are pinned at Info by with_levels, even under AW_DEBUG.
             assert_eq!(
                 route(true, "aw_server", log::Level::Debug, aw_debug),
                 (None, None)
@@ -459,6 +461,18 @@ mod tests {
             route(true, "tao::platform_impl", log::Level::Warn, false),
             (None, None)
         );
+    }
+
+    #[test]
+    fn file_output_caps_app_debug_even_when_enabled() {
+        // Unlike server Debug, this passes with_levels and exercises the downstream file cap.
+        assert!(passes("aw_tauri_lib", log::Level::Debug, true));
+        for server_log in [false, true] {
+            assert_eq!(
+                route(server_log, "aw_tauri_lib", log::Level::Debug, true),
+                (None, None)
+            );
+        }
     }
 
     #[test]
@@ -486,7 +500,12 @@ mod tests {
     #[test]
     fn rocket_filter_never_raises_the_default_level() {
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true), (true, true)] {
-            for target in ["rocket", "rocket::launch", "rocket::server::_"] {
+            for target in [
+                "rocket",
+                "rocket::launch",
+                "rocket::launch::_",
+                "rocket::server::_",
+            ] {
                 for level in [
                     log::Level::Error,
                     log::Level::Warn,
@@ -511,6 +530,11 @@ mod tests {
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
             for (target, level, message) in [
                 ("rocket::server", log::Level::Info, "GET /?token=s3cret:"),
+                (
+                    "rocket::launch::_",
+                    log::Level::Warn,
+                    "Launch diagnostic: /?token=s3cret",
+                ),
                 (
                     "rocket::server::_",
                     log::Level::Error,
