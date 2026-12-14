@@ -2132,12 +2132,30 @@ mod tests {
                 .as_nanos()
         ));
         let datastore = aw_datastore::Datastore::new(path.to_str().unwrap().to_string(), false);
-        datastore
-            .set_key_value("pending", "survives restart")
-            .unwrap();
+        let bucket = serde_json::from_value(serde_json::json!({
+            "id": "restart-test",
+            "type": "test",
+            "client": "aw-tauri-test",
+            "hostname": "localhost"
+        }))
+        .unwrap();
+        datastore.create_bucket(&bucket).unwrap();
         let reader =
             aw_datastore::Datastore::open_reader(path.to_str().unwrap().to_string()).unwrap();
-        assert!(reader.get_key_value("pending").is_err());
+        // Settings writes now commit before returning. Ordinary event writes are
+        // still buffered, so use one to exercise the restart's final flush.
+        let event = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-01T00:00:00Z",
+            "duration": 1,
+            "data": {"pending": "survives restart"}
+        }))
+        .unwrap();
+        let pending = datastore.insert_events("restart-test", &[event]).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(reader
+            .get_events("restart-test", None, None, None)
+            .unwrap()
+            .is_empty());
         let caller = std::thread::current().id();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -2149,7 +2167,13 @@ mod tests {
             move || {
                 // Model a manager worker waiting for the UI thread to create an alert.
                 assert_ne!(std::thread::current().id(), caller);
-                assert!(writer.get_key_value("pending").is_ok());
+                assert_eq!(
+                    writer
+                        .get_events("restart-test", None, None, None)
+                        .unwrap()
+                        .len(),
+                    1
+                );
                 stop_tx.send(()).unwrap();
                 resume_rx
                     .recv_timeout(std::time::Duration::from_secs(2))
@@ -2157,7 +2181,10 @@ mod tests {
             },
             move || {
                 assert_ne!(std::thread::current().id(), caller);
-                assert_eq!(reader.get_key_value("pending").unwrap(), "survives restart");
+                assert_eq!(
+                    reader.get_events("restart-test", None, None, None).unwrap(),
+                    pending
+                );
                 reader.close();
                 restart_tx.send(()).unwrap();
             },
