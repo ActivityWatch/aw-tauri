@@ -467,6 +467,7 @@ version = "0.1.0"
 dependencies = [
  "auto-launch",
  "aw-datastore",
+ "aw-models",
  "aw-server",
  "chrono",
  "clap",

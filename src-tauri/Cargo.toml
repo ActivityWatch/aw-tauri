@@ -71,3 +71,6 @@ winreg = "0.55"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2.2.0"
+
+[dev-dependencies]
+aw-models = { git = "https://github.com/ActivityWatch/aw-server-rust.git", branch = "master" }
