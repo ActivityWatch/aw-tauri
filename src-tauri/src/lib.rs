@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod update_channel;
 mod updater_ui;
 mod webkit_env;
 
@@ -366,6 +367,11 @@ fn write_formatted_config(config: &UserConfig, path: &Path) -> Result<(), std::i
     output.push_str(&format!(
         "auto_download = {}\n",
         config.updates.auto_download
+    ));
+    output.push_str("# \"stable\", or \"beta\" to also receive prereleases\n");
+    output.push_str(&format!(
+        "channel = \"{}\"\n",
+        config.updates.channel.as_str()
     ));
 
     // Add module_args section, for modules that aren't autostarted but still need args
@@ -746,6 +752,10 @@ pub struct UpdatesConfig {
     /// When false, prompt the user before starting the download.
     #[serde(default = "default_auto_download")]
     pub auto_download: bool,
+    /// `"stable"` (default) or `"beta"`. Beta also offers prereleases; see
+    /// `update_channel`. Ignored by builds with their own feed (research).
+    #[serde(default)]
+    pub channel: update_channel::UpdateChannel,
 }
 
 fn default_auto_download() -> bool {
@@ -761,6 +771,7 @@ impl Default for UpdatesConfig {
         Self {
             check: default_true(),
             auto_download: default_auto_download(),
+            channel: update_channel::UpdateChannel::default(),
         }
     }
 }
@@ -923,6 +934,32 @@ mod config_default_tests {
             module_names(&config.autostart),
             names(&super::default_autostart_modules(&[]))
         );
+    }
+
+    #[test]
+    fn update_channel_defaults_to_stable_and_round_trips() {
+        use super::update_channel::UpdateChannel;
+        let config: UserConfig = toml::from_str("port = 5666\ndiscovery_paths = []\n")
+            .expect("a config without [updates] should parse");
+        assert_eq!(config.updates.channel, UpdateChannel::Stable);
+
+        let mut config: UserConfig =
+            toml::from_str("port = 5666\ndiscovery_paths = []\n[updates]\nchannel = \"beta\"\n")
+                .expect("config should parse");
+        assert_eq!(config.updates.channel, UpdateChannel::Beta);
+
+        let dir =
+            std::env::temp_dir().join(format!("aw-tauri-update-channel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            config.updates.channel = channel;
+            super::write_formatted_config(&config, &path).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            let reread: UserConfig = toml::from_str(&written).expect("written config parses");
+            assert_eq!(reread.updates.channel, channel, "{written}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1310,6 +1347,38 @@ fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
 /// Logs progress in 10% increments (rather than on every chunk) to avoid
 /// flooding the log file. Does **not** restart automatically — the user must
 /// click "Restart Now" in the progress dialog after install succeeds.
+/// The updater for `channel`: the build's configured feed, or the beta feed
+/// when a standard build opts in (see `update_channel`).
+fn build_updater(
+    handle: &AppHandle,
+    channel: update_channel::UpdateChannel,
+) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater> {
+    let configured: Vec<tauri::Url> = handle
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|c| c.get("endpoints"))
+        .and_then(|e| serde_json::from_value(e.clone()).ok())
+        .unwrap_or_default();
+    let mut builder = handle
+        .updater_builder()
+        .version_comparator(|current, release| {
+            update_channel::is_newer(&current, &release.version)
+        });
+    match update_channel::endpoint_override(&configured, channel) {
+        Some(endpoints) => {
+            info!("Using beta update feed: {}", endpoints[0]);
+            builder = builder.endpoints(endpoints)?;
+        }
+        None if channel == update_channel::UpdateChannel::Beta => {
+            info!("Beta channel ignored: this build has its own update feed");
+        }
+        None => {}
+    }
+    builder.build()
+}
+
 async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_updater::Update) {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -1858,7 +1927,9 @@ pub fn run() {
                     "Autoupdate configuration: auto_download = {}",
                     get_config().updates.auto_download
                 );
-                match handle.updater() {
+                let channel = get_config().updates.channel;
+                info!("Update channel: {}", channel.as_str());
+                match build_updater(&handle, channel) {
                     Ok(updater) => match updater.check().await {
                         Ok(Some(update)) => {
                             let auto_download = get_config().updates.auto_download;
