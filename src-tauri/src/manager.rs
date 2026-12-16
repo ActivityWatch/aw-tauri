@@ -116,6 +116,24 @@ impl Module {
     }
 }
 
+/// Automatic restarts allowed before a module is left stopped.
+const MAX_AUTO_RESTARTS: u32 = 3;
+
+/// Outcome of [`ManagerState::plan_restart`].
+#[derive(Debug, PartialEq, Eq)]
+enum RestartPlan {
+    /// A stop was requested (or the module is unknown): nothing to do.
+    Skip,
+    Retry {
+        delay_secs: u64,
+        restart_count: u32,
+        generation: u64,
+    },
+    GiveUp {
+        generation: u64,
+    },
+}
+
 /// Tray menu ID for the "Enable notifications" toggle.
 pub(crate) const NOTIFY_TOGGLE_ID: &str = "notify_toggle";
 
@@ -209,7 +227,8 @@ impl ManagerState {
         }
         debug!("Modules: {:?}", self.modules);
     }
-    fn stopped_module(&mut self, name: &str, pid: u32) {
+    /// Returns false for a stale exit from a process that is no longer the tracked one.
+    fn stopped_module(&mut self, name: &str, pid: u32) -> bool {
         info!("Stopped module: {name} (pid {pid})");
         if let Some(module) = self.modules.get_mut(name) {
             // Drop Stopped messages from a process that is no longer the tracked one.
@@ -220,7 +239,7 @@ impl ManagerState {
                     "Ignoring stale Stopped for {name}: pid {pid} ≠ tracked {:?}",
                     module.pid
                 );
-                return;
+                return false;
             }
             module.run_state = Some(false);
             module.pid = None;
@@ -233,6 +252,31 @@ impl ManagerState {
             {
                 module.restart_count = 0;
             }
+        }
+        true
+    }
+
+    /// What to do after `name` exited without our having asked it to stop. The exit status
+    /// doesn't matter: a module that returns 0 on its own (aw-awatcher on X11 when no window
+    /// has focus at startup) is as dead as one that crashed. A stop request (`pending_shutdown`:
+    /// tray toggle, quit) is the only thing that makes an exit expected.
+    fn plan_restart(&self, name: &str) -> RestartPlan {
+        let Some(module) = self.modules.get(name) else {
+            return RestartPlan::Skip;
+        };
+        if module.pending_shutdown {
+            return RestartPlan::Skip;
+        }
+        let generation = module.generation;
+        if module.restart_count < MAX_AUTO_RESTARTS {
+            // Exponential backoff: restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
+            RestartPlan::Retry {
+                delay_secs: 2u64.pow(module.restart_count + 1),
+                restart_count: module.restart_count,
+                generation,
+            }
+        } else {
+            RestartPlan::GiveUp { generation }
         }
     }
 
@@ -889,76 +933,69 @@ fn handle(
                     }
                 }
                 ModuleMessage::Stopped { name, pid, output } => {
-                    state_guard.stopped_module(&name, pid);
+                    let current = state_guard.stopped_module(&name, pid);
                     let name_clone = name.clone();
+                    // Exit status only changes how loudly we log. Whether to restart depends
+                    // on whether a stop was requested (see `ManagerState::plan_restart`).
                     if output.status.success() {
-                        info!("Module {name} exited successfully");
+                        info!("Module {name} exited with status 0");
                     } else {
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
-                        thread::spawn(move || {
-                            let (should_restart, restart_info, generation) = {
-                                let state_guard = state_clone
+                    }
+                    // A stale exit (replacement already running) must not schedule a restart:
+                    // modules usually exit 0 on SIGTERM, so a rapid stop/start toggle hits this.
+                    let plan = if current {
+                        state_guard.plan_restart(&name)
+                    } else {
+                        RestartPlan::Skip
+                    };
+                    if plan != RestartPlan::Skip {
+                        let exited_zero = output.status.success();
+                        thread::spawn(move || match plan {
+                            RestartPlan::Skip => {}
+                            RestartPlan::Retry {
+                                delay_secs: secs,
+                                restart_count,
+                                generation,
+                            } => {
+                                let attempt = restart_count + 1;
+                                let how = if exited_zero { "exited" } else { "crashed" };
+                                // One log line per restart attempt (max 3 total with limit case).
+                                error!(
+                                    "Module {name_clone} {how} unexpectedly (attempt {attempt} of {MAX_AUTO_RESTARTS}); restarting in {secs}s"
+                                );
+                                show_module_warning(
+                                    &event_tx_for_restart,
+                                    &name_clone,
+                                    &format!(
+                                        "Stopped unexpectedly. Restarting in {secs} seconds…\n\
+                                         Automatic retry {attempt} of {MAX_AUTO_RESTARTS} — you don’t need to do anything yet."
+                                    ),
+                                    module_alert_ui::StatusKind::Warning,
+                                );
+
+                                thread::sleep(Duration::from_secs(secs));
+
+                                let mut state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
-                                let module = state_guard.modules.get(&name_clone);
 
-                                // If shutdown is pending, exit early
-                                if module.is_some_and(|m| m.pending_shutdown) {
-                                    return; // Exit the entire thread
+                                let Some(module) = state_guard.modules.get_mut(&name_clone) else {
+                                    return;
+                                };
+                                // The user may have started the module during the backoff (and
+                                // maybe stopped it again, or it crashed and scheduled its own
+                                // retry). Any start since the crash supersedes this retry.
+                                if module.generation != generation || module.pending_shutdown {
+                                    debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
+                                    return;
                                 }
-
-                                let restart_count = module.map_or(0, |m| m.restart_count);
-                                let generation = module.map_or(0, |m| m.generation);
-                                if restart_count < 3 {
-                                    // Exponential backoff: 2^(restart_count + 1) seconds
-                                    // restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
-                                    let delay_secs = 2u64.pow(restart_count + 1);
-                                    (true, Some((delay_secs, restart_count)), generation)
-                                } else {
-                                    (false, None, generation)
-                                }
-                            };
-
-                            if should_restart {
-                                if let Some((secs, restart_count)) = restart_info {
-                                    let attempt = restart_count + 1;
-                                    // One log line per restart attempt (max 3 total with limit case).
-                                    error!(
-                                        "Module {name_clone} crashed (attempt {attempt} of 3); restarting in {secs}s"
-                                    );
-                                    show_module_warning(
-                                        &event_tx_for_restart,
-                                        &name_clone,
-                                        &format!(
-                                            "Stopped unexpectedly. Restarting in {secs} seconds…\n\
-                                             Automatic retry {attempt} of 3 — you don’t need to do anything yet."
-                                        ),
-                                        module_alert_ui::StatusKind::Warning,
-                                    );
-
-                                    thread::sleep(Duration::from_secs(secs));
-
-                                    let mut state_guard = state_clone
-                                        .lock()
-                                        .expect("Failed to acquire manager_state lock");
-
-                                    let Some(module) = state_guard.modules.get_mut(&name_clone)
-                                    else {
-                                        return;
-                                    };
-                                    // The user may have started the module during the backoff (and
-                                    // maybe stopped it again, or it crashed and scheduled its own
-                                    // retry). Any start since the crash supersedes this retry.
-                                    if module.generation != generation || module.pending_shutdown {
-                                        debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
-                                        return;
-                                    }
-                                    module.restart_count = restart_count + 1;
-                                    // start_module falls back to the args this module was last started with
-                                    state_guard.start_module(&name_clone, None);
-                                }
-                            } else {
+                                module.restart_count = restart_count + 1;
+                                // start_module falls back to the args this module was last started with
+                                state_guard.start_module(&name_clone, None);
+                            }
+                            RestartPlan::GiveUp { generation } => {
                                 // Restart limit reached — update UI; no 4th log line (cap is 3).
                                 let mut state_guard = state_clone
                                     .lock()
@@ -981,11 +1018,17 @@ fn handle(
                                 );
                             }
                         });
-
+                    }
+                    debug!(
+                        "Module {name} stdout: {}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                    if output.status.success() {
                         debug!(
-                            "Module {name} stdout: {}",
-                            String::from_utf8_lossy(&output.stdout)
+                            "Module {name} stderr: {}",
+                            String::from_utf8_lossy(&output.stderr)
                         );
+                    } else {
                         error!(
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
@@ -1865,6 +1908,68 @@ mod tests {
         let mut state = state_with_module("aw-watcher", 2, Some(Instant::now()));
         state.stopped_module("aw-watcher", 1234);
         assert_eq!(state.modules["aw-watcher"].restart_count, 2);
+    }
+
+    /// aw-awatcher on X11 exits 0 right after startup when no window has focus. The exit status
+    /// never reaches the restart decision, so the same plan applies to it as to a crash.
+    #[test]
+    fn unrequested_exit_is_restarted_with_capped_backoff() {
+        for (count, secs) in [(0, 2), (1, 4), (2, 8)] {
+            let mut state = state_with_module("aw-awatcher", count, Some(Instant::now()));
+            assert!(state.stopped_module("aw-awatcher", 1234));
+            assert_eq!(
+                state.plan_restart("aw-awatcher"),
+                RestartPlan::Retry {
+                    delay_secs: secs,
+                    restart_count: count,
+                    generation: 1,
+                }
+            );
+        }
+        let mut state = state_with_module("aw-awatcher", MAX_AUTO_RESTARTS, Some(Instant::now()));
+        state.stopped_module("aw-awatcher", 1234);
+        assert_eq!(
+            state.plan_restart("aw-awatcher"),
+            RestartPlan::GiveUp { generation: 1 }
+        );
+    }
+
+    #[test]
+    fn requested_stop_is_not_restarted() {
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        state.stop_module("aw-awatcher"); // tray toggle or quit
+        state.stopped_module("aw-awatcher", 1234);
+        assert_eq!(state.plan_restart("aw-awatcher"), RestartPlan::Skip);
+    }
+
+    #[test]
+    fn stale_exit_is_not_planned_for_restart() {
+        // Rapid toggle: the replacement (pid 1234) is already tracked when the old process's
+        // exit arrives.
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        assert!(!state.stopped_module("aw-awatcher", 999));
+        assert_eq!(state.modules["aw-awatcher"].pid, Some(1234));
+    }
+
+    #[test]
+    fn unknown_module_exit_is_ignored() {
+        let state = state_with_module("aw-awatcher", 0, None);
+        assert_eq!(state.plan_restart("aw-other"), RestartPlan::Skip);
+    }
+
+    /// The exit-0 case through the real spawn path: the Stopped output reports success, and the
+    /// plan for it is still a restart.
+    #[cfg(unix)]
+    #[test]
+    fn module_exiting_zero_by_itself_gets_restart_plan() {
+        let output = run_generic_module("exit 0");
+        assert!(output.status.success());
+        let mut state = state_with_module("sh", 0, Some(Instant::now()));
+        state.stopped_module("sh", 1234);
+        assert!(matches!(
+            state.plan_restart("sh"),
+            RestartPlan::Retry { delay_secs: 2, .. }
+        ));
     }
 
     /// Runs `script` through the generic module path and returns its Stopped output.
