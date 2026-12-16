@@ -234,7 +234,10 @@ impl ManagerState {
             // Drop Stopped messages from a process that is no longer the tracked one.
             // This prevents a delayed exit from an old process clobbering a replacement
             // that was started while the old one was shutting down (rapid toggle race).
-            if module.pid.is_some() && module.pid != Some(pid) {
+            // Started always precedes Stopped for the same process, so the live process is the one
+            // we track. A `None` pid means the module was reset for a replacement (notify
+            // re-enable) that hasn't reported Started yet, so an exit then is the old process's.
+            if module.pid != Some(pid) {
                 debug!(
                     "Ignoring stale Stopped for {name}: pid {pid} ≠ tracked {:?}",
                     module.pid
@@ -254,6 +257,18 @@ impl ManagerState {
             }
         }
         true
+    }
+
+    /// Records the exit of `pid` and decides what follows. The only input from the process is its
+    /// pid, never its exit status. A stale exit (replacement already running or being started) must
+    /// not schedule a restart: modules usually exit 0 on SIGTERM, so a rapid stop/start toggle hits
+    /// this.
+    fn plan_for_exit(&mut self, name: &str, pid: u32) -> RestartPlan {
+        if self.stopped_module(name, pid) {
+            self.plan_restart(name)
+        } else {
+            RestartPlan::Skip
+        }
     }
 
     /// What to do after `name` exited without our having asked it to stop. The exit status
@@ -933,7 +948,6 @@ fn handle(
                     }
                 }
                 ModuleMessage::Stopped { name, pid, output } => {
-                    let current = state_guard.stopped_module(&name, pid);
                     let name_clone = name.clone();
                     // Exit status only changes how loudly we log. Whether to restart depends
                     // on whether a stop was requested (see `ManagerState::plan_restart`).
@@ -943,13 +957,7 @@ fn handle(
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
                     }
-                    // A stale exit (replacement already running) must not schedule a restart:
-                    // modules usually exit 0 on SIGTERM, so a rapid stop/start toggle hits this.
-                    let plan = if current {
-                        state_guard.plan_restart(&name)
-                    } else {
-                        RestartPlan::Skip
-                    };
+                    let plan = state_guard.plan_for_exit(&name, pid);
                     if plan != RestartPlan::Skip {
                         let exited_zero = output.status.success();
                         thread::spawn(move || match plan {
@@ -1937,9 +1945,13 @@ mod tests {
     #[test]
     fn requested_stop_is_not_restarted() {
         let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        // stop_module sends a real SIGTERM to the tracked pid, and the fixture's 1234 may belong
+        // to an unrelated process. Track a pid-less module instead (a stop still marks it).
+        state.modules.get_mut("aw-awatcher").unwrap().pid = None;
         state.stop_module("aw-awatcher"); // tray toggle or quit
-        state.stopped_module("aw-awatcher", 1234);
-        assert_eq!(state.plan_restart("aw-awatcher"), RestartPlan::Skip);
+        assert!(state.modules["aw-awatcher"].pending_shutdown);
+        state.modules.get_mut("aw-awatcher").unwrap().pid = Some(1234);
+        assert_eq!(state.plan_for_exit("aw-awatcher", 1234), RestartPlan::Skip);
     }
 
     #[test]
@@ -1947,8 +1959,21 @@ mod tests {
         // Rapid toggle: the replacement (pid 1234) is already tracked when the old process's
         // exit arrives.
         let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
-        assert!(!state.stopped_module("aw-awatcher", 999));
+        assert_eq!(state.plan_for_exit("aw-awatcher", 999), RestartPlan::Skip);
         assert_eq!(state.modules["aw-awatcher"].pid, Some(1234));
+    }
+
+    /// aw-notify disabled and re-enabled before the old process's exit is processed:
+    /// `set_notify_enabled(true)` clears the pid and the replacement hasn't reported Started, so
+    /// the old process's exit 0 arrives with no tracked pid. It must not plan a retry.
+    #[test]
+    fn stale_exit_with_no_tracked_pid_is_not_planned_for_restart() {
+        let mut state = state_with_module("aw-notify", 0, Some(Instant::now()));
+        let module = state.modules.get_mut("aw-notify").unwrap();
+        module.pid = None;
+        module.run_state = Some(false);
+        assert_eq!(state.plan_for_exit("aw-notify", 999), RestartPlan::Skip);
+        assert_eq!(state.modules["aw-notify"].restart_count, 0);
     }
 
     #[test]
@@ -1957,30 +1982,31 @@ mod tests {
         assert_eq!(state.plan_restart("aw-other"), RestartPlan::Skip);
     }
 
-    /// The exit-0 case through the real spawn path: the Stopped output reports success, and the
-    /// plan for it is still a restart.
+    /// The exit-0 case through the real spawn path: the pid and exit that `handle` receives from a
+    /// spawned module that exits 0 on its own are fed to the same decision `handle` makes.
     #[cfg(unix)]
     #[test]
     fn module_exiting_zero_by_itself_gets_restart_plan() {
-        let output = run_generic_module("exit 0");
+        let (pid, output) = run_generic_module("exit 0");
         assert!(output.status.success());
         let mut state = state_with_module("sh", 0, Some(Instant::now()));
-        state.stopped_module("sh", 1234);
+        state.started_module("sh", pid, None);
         assert!(matches!(
-            state.plan_restart("sh"),
+            state.plan_for_exit("sh", pid),
             RestartPlan::Retry { delay_secs: 2, .. }
         ));
     }
 
-    /// Runs `script` through the generic module path and returns its Stopped output.
+    /// Runs `script` through the generic module path and returns the pid and output of its
+    /// Stopped message.
     #[cfg(unix)]
-    fn run_generic_module(script: &str) -> std::process::Output {
+    fn run_generic_module(script: &str) -> (u32, std::process::Output) {
         let (tx, rx) = channel();
         let args = vec!["-c".to_string(), script.to_string()];
         start_generic_module_thread("sh".into(), "/bin/sh".into(), Some(args), 5600, tx);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(ModuleMessage::Stopped { output, .. }) => return output,
+                Ok(ModuleMessage::Stopped { pid, output, .. }) => return (pid, output),
                 Ok(_) => continue,
                 Err(e) => panic!("module never stopped: {e}"),
             }
@@ -2030,7 +2056,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generic_module_captures_stderr() {
-        let output = run_generic_module("echo boom >&2; exit 3");
+        let (_, output) = run_generic_module("echo boom >&2; exit 3");
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stderr, b"boom\n");
     }
@@ -2039,7 +2065,7 @@ mod tests {
     #[test]
     fn generic_module_keeps_only_output_tail() {
         // ~1 MiB on stdout, then a marker that must survive in the tail.
-        let output =
+        let (_, output) =
             run_generic_module("head -c 1048576 /dev/zero | tr '\\0' x; echo; echo tail-marker");
         assert!(output.status.success());
         assert!(output.stdout.len() <= OUTPUT_TAIL_BYTES);
