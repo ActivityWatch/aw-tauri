@@ -237,13 +237,15 @@ fn array_remove(modules: &mut Array, i: usize) {
             format!("{suffix}{trailing}")
         };
         let rest = split_first_line(&tail).1.to_owned();
+        // With nothing left before `]`, a same-line comment kept from the line
+        // above would comment the bracket out: end that line first.
+        let rest = if rest.is_empty() && (i == 0 || keep_prev.contains('#')) {
+            "\n".to_owned()
+        } else {
+            rest
+        };
         if i == 0 {
             modules.set_trailing_comma(false);
-            let rest = if rest.is_empty() {
-                "\n".to_owned()
-            } else {
-                rest
-            };
             modules.set_trailing(format!("{keep_prev}{rest}"));
         } else if trailing_comma {
             modules.set_trailing(format!("{keep_prev}{rest}"));
@@ -712,6 +714,21 @@ aw-awatcher = "--verbose"
                 !removed.contains("# rust") && !removed.contains("# window + afk"),
                 "{removed}"
             );
+        }
+    }
+
+    /// Removing the last entry when `]` follows it directly must not leave the
+    /// previous entry's comment in front of `]` (ActivityWatch/aw-tauri#374).
+    #[test]
+    fn removing_last_entry_keeps_bracket_out_of_comment() {
+        let head = "port = 5600\ndiscovery_paths = []\n[autostart]\n";
+        for comma in ["", ","] {
+            let source = format!(
+                "{head}modules = [\"aw-watcher-afk\", # afk\n           \"aw-watcher-window\"{comma}]\n"
+            );
+            let out = set(&source, "aw-watcher-window", false);
+            assert_eq!(modules_of(&out), ["aw-watcher-afk"], "{out}");
+            assert_eq!(out.matches("# afk").count(), 1, "{out}");
         }
     }
 
