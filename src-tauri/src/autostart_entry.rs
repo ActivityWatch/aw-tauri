@@ -77,13 +77,91 @@ pub fn command_executable(command: &str) -> Option<String> {
     windows_command_token(command).map(|(executable, _)| executable)
 }
 
+/// A directory name can contain spaces, an existing file cannot be one: if a
+/// space-separated prefix is a real file (or resolves to one via an implied
+/// `.exe`), it is a wrapper and what follows is its argument.
+#[cfg(any(not(target_os = "linux"), test))]
+fn is_existing_file(path: &str) -> bool {
+    Path::new(path).is_file()
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn unquoted_windows_activitywatch_end(
+    trimmed: &str,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Option<usize> {
+    // Only a drive-letter or UNC path can be a spaced install directory. A bare
+    // wrapper name (`launcher apps\aw-tauri.exe`) resolves through PATH and its
+    // next token is an argument, so never extend it.
+    let bytes = trimmed.as_bytes();
+    let absolute = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || trimmed.starts_with("\\\\");
+    if !absolute {
+        return None;
+    }
+    let mut pos = 0;
+    // Longest match wins: a directory can be named `aw` (`C:\My Apps\aw builds\aw-tauri.exe`).
+    let mut best = None;
+    while pos < trimmed.len() {
+        let rest = &trimmed[pos..];
+        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token_end = pos + token_len;
+        let candidate = &trimmed[..token_end];
+        if is_activitywatch_executable(candidate) {
+            best = Some(token_end);
+        }
+        if is_file(candidate) || is_file(&format!("{candidate}.exe")) {
+            // An existing file ends the scan and IS the executable. If it is not
+            // ActivityWatch it is a wrapper, so the caller refuses it; an earlier
+            // `aw`-named directory prefix must never stand in for it.
+            return Some(token_end);
+        }
+        let token = &rest[..token_len];
+        let lower = token.to_ascii_lowercase();
+        if [".exe", ".bat", ".cmd", ".com", ".ps1"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            // Same rule as an existing file.
+            return Some(token_end);
+        }
+        let after_ws = trimmed[token_end..].trim_start();
+        if after_ws.is_empty() {
+            return best;
+        }
+        let bytes = after_ws.as_bytes();
+        let starts_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if starts_drive || after_ws.starts_with(['-', '/', '\\', '"', '\'']) {
+            return best;
+        }
+        pos = trimmed.len() - after_ws.len();
+    }
+    best
+}
+
 #[cfg(any(not(target_os = "linux"), test))]
 fn windows_command_token(command: &str) -> Option<(String, usize)> {
+    windows_command_token_with(command, &is_existing_file)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn windows_command_token_with(
+    command: &str,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Option<(String, usize)> {
     let trimmed = command.trim_start();
     let start = command.len() - trimmed.len();
     let (executable, end) = if let Some(rest) = trimmed.strip_prefix('"') {
         let end = rest.find('"')?;
         (rest[..end].to_string(), end + 2)
+    } else if let Some(end) = unquoted_windows_activitywatch_end(trimmed, is_file) {
+        (trimmed[..end].to_string(), end)
     } else {
         let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         (trimmed[..end].to_string(), end)
@@ -935,6 +1013,100 @@ mod tests {
             &executable,
             Path::new("/Applications/Activity Watch/aw-tauri")
         ));
+    }
+
+    #[test]
+    fn unquoted_windows_path_with_spaces_is_read_whole() {
+        let exe = r"C:\Program Files\ActivityWatch\aw-tauri.exe";
+        let no_files = |_: &str| false;
+        let (got, end) = super::windows_command_token_with(&format!("{exe} "), &no_files).unwrap();
+        assert_eq!(got, exe);
+        assert_eq!(end, exe.len());
+
+        let with_args = format!("{exe} --mini --port 5700");
+        assert_eq!(
+            super::windows_command_token_with(&with_args, &no_files),
+            Some((exe.to_string(), exe.len()))
+        );
+        assert_eq!(
+            super::replace_windows_command(&with_args, r"C:\New Dir\aw-tauri.exe"),
+            Some(r#""C:\New Dir\aw-tauri.exe" --mini --port 5700"#.to_string())
+        );
+
+        // Wrappers with unquoted paths must still be refused.
+        for wrapper in [
+            r"C:\tools\launcher.exe C:\old\aw-tauri.exe --mini",
+            r"C:\tools\launcher C:\old\aw-tauri.exe --mini",
+            r"C:\tools\launcher.exe sub\aw-tauri.exe --mini",
+        ] {
+            assert_eq!(
+                super::replace_windows_command(wrapper, r"C:\new\aw-tauri.exe"),
+                None,
+                "{wrapper}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_after_an_aw_named_directory_is_refused() {
+        // aw-tauri#383 review: `C:\My Apps\aw` is a directory prefix, not the
+        // executable, when a different executable follows it.
+        let command = r"C:\My Apps\aw builds\launcher.exe --mini";
+        for is_file in [(&|_: &str| false) as &dyn Fn(&str) -> bool, &|p: &str| {
+            p == r"C:\My Apps\aw builds\launcher.exe"
+        }] {
+            assert_eq!(
+                super::windows_command_token_with(command, is_file).map(|(path, _)| path),
+                Some(r"C:\My Apps\aw builds\launcher.exe".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn bare_windows_wrapper_name_is_never_extended_over_its_arguments() {
+        // aw-tauri#383 review: PATH-resolved wrapper followed by a relative path.
+        let command = r"launcher apps\aw-tauri.exe --mini";
+        assert_eq!(
+            super::windows_command_token_with(command, &|_: &str| false),
+            Some(("launcher".to_string(), "launcher".len()))
+        );
+        assert_eq!(
+            super::replace_windows_command(command, r"C:\new\aw-tauri.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_extensionless_wrapper_resolving_to_a_file_is_refused() {
+        let is_file = |p: &str| p == r"C:\tools\launcher.exe";
+        let command = r"C:\tools\launcher sub\aw-tauri.exe --mini";
+        assert_eq!(
+            super::windows_command_token_with(command, &is_file),
+            Some((r"C:\tools\launcher".to_string(), r"C:\tools\launcher".len()))
+        );
+        // Without such a file it is a spaced directory and is read whole.
+        let exe = r"C:\tools\launcher sub\aw-tauri.exe";
+        assert_eq!(
+            super::windows_command_token_with(command, &|_: &str| false),
+            Some((exe.to_string(), exe.len()))
+        );
+    }
+
+    #[test]
+    fn a_windows_directory_named_like_the_executable_does_not_end_the_path_early() {
+        // Review finding on aw-tauri#383: the scan stopped at the first prefix
+        // whose basename looked like ActivityWatch, so a directory named `aw`
+        // truncated the path and left `builds\aw-tauri.exe` behind as an argument.
+        let exe = r"C:\My Apps\aw builds\aw-tauri.exe";
+        let command = format!("{exe} --mini");
+        assert_eq!(
+            super::windows_command_token_with(&command, &|_: &str| false),
+            Some((exe.to_string(), exe.len()))
+        );
+        assert_eq!(
+            super::replace_windows_command(&command, r"C:\New\aw-tauri.exe"),
+            Some(r#""C:\New\aw-tauri.exe" --mini"#.to_string())
+        );
     }
 
     fn temp_home() -> PathBuf {
