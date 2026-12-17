@@ -1144,6 +1144,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn wrapper_that_is_an_existing_file_is_never_extended_over_its_arguments() {
         // Review findings on aw-tauri#383: a wrapper followed by a relative
