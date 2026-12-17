@@ -41,15 +41,21 @@ pub fn expected_registered_path_with(
 ) -> Option<PathBuf> {
     // `APPIMAGE` is inherited: a deb/rpm build started from a terminal inside
     // another AppImage sees that application's path. Only an executable inside
-    // an AppImage mount is ours to describe by the image path.
-    let in_mount = current_exe.as_deref().is_some_and(is_appimage_mount);
+    // an AppImage mount or extraction directory is ours to describe by the image path.
+    let in_mount = current_exe.as_deref().is_some_and(runs_from_appimage);
     appimage.filter(|_| in_mount).or(current_exe)
 }
 
-/// Whether `exe` runs from an AppImage mount (`$TMPDIR/.mount_*/...`).
-pub fn is_appimage_mount(exe: &Path) -> bool {
-    exe.components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with(".mount_"))
+/// Whether `exe` runs from inside an AppImage: the FUSE mount
+/// (`$TMPDIR/.mount_*/...`) or, with `--appimage-extract-and-run` /
+/// `APPIMAGE_EXTRACT_AND_RUN=1`, the extraction directory
+/// (`$TMPDIR/appimage_extracted_<hash>/...`). Both are temporary, so the
+/// image path in `$APPIMAGE` is what autostart must register.
+pub fn runs_from_appimage(exe: &Path) -> bool {
+    exe.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with(".mount_") || name.starts_with("appimage_extracted_")
+    })
 }
 
 /// Drops an `APPIMAGE` inherited from another application, so neither
@@ -62,7 +68,7 @@ pub fn drop_foreign_appimage_env() {
     }
     // If the executable can't be resolved, keep the variable: that is the
     // existing behaviour for a real AppImage run.
-    if matches!(std::env::current_exe(), Ok(exe) if !is_appimage_mount(&exe)) {
+    if matches!(std::env::current_exe(), Ok(exe) if !runs_from_appimage(&exe)) {
         std::env::remove_var("APPIMAGE");
     }
 }
@@ -483,7 +489,7 @@ fn windows_registered_executable(app_name: &str) -> Option<String> {
 mod tests {
     use super::{
         command_executable, desktop_exec, executable_matches_path, expected_registered_path_with,
-        is_appimage_mount, plist_program_arguments,
+        plist_program_arguments, runs_from_appimage,
     };
     use std::path::{Path, PathBuf};
 
@@ -901,10 +907,21 @@ mod tests {
         assert_eq!(expected, Some(PathBuf::from("/usr/bin/aw-tauri")));
 
         // A nested binary inside the mount still counts as an AppImage run.
-        assert!(is_appimage_mount(Path::new(
+        assert!(runs_from_appimage(Path::new(
             "/tmp/.mount_aw1234/usr/bin/aw-tauri"
         )));
-        assert!(!is_appimage_mount(Path::new("/usr/bin/aw-tauri")));
+        // `--appimage-extract-and-run` runs from an extraction directory, not a
+        // FUSE mount; the image path must still win there.
+        let extracted = PathBuf::from("/tmp/appimage_extracted_0123abcd/usr/bin/aw-tauri");
+        assert!(runs_from_appimage(&extracted));
+        assert_eq!(
+            expected_registered_path_with(
+                Some(PathBuf::from("/home/u/aw.AppImage")),
+                Some(extracted)
+            ),
+            Some(PathBuf::from("/home/u/aw.AppImage"))
+        );
+        assert!(!runs_from_appimage(Path::new("/usr/bin/aw-tauri")));
     }
 
     #[cfg(target_os = "linux")]
