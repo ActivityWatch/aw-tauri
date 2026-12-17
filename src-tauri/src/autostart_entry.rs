@@ -78,8 +78,9 @@ pub fn command_executable(command: &str) -> Option<String> {
 }
 
 /// A directory name can contain spaces, an existing file cannot be one: if a
-/// space-separated prefix is a real file (or, on Windows, resolves to one via an
-/// implied `.exe`), it is a wrapper and what follows is its argument.
+/// space-separated prefix is a real file (or resolves to one via an implied
+/// `.exe`), it is a wrapper and what follows is its argument.
+#[cfg(any(not(target_os = "linux"), test))]
 fn is_existing_file(path: &str) -> bool {
     Path::new(path).is_file()
 }
@@ -89,6 +90,18 @@ fn unquoted_windows_activitywatch_end(
     trimmed: &str,
     is_file: &dyn Fn(&str) -> bool,
 ) -> Option<usize> {
+    // Only a drive-letter or UNC path can be a spaced install directory. A bare
+    // wrapper name (`launcher apps\aw-tauri.exe`) resolves through PATH and its
+    // next token is an argument, so never extend it.
+    let bytes = trimmed.as_bytes();
+    let absolute = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || trimmed.starts_with("\\\\");
+    if !absolute {
+        return None;
+    }
     let mut pos = 0;
     // Longest match wins: a directory can be named `aw` (`C:\My Apps\aw builds\aw-tauri.exe`).
     let mut best = None;
@@ -161,14 +174,6 @@ fn windows_command_token_with(
 /// byte offsets so replacement never changes the argument suffix.
 #[cfg(any(target_os = "linux", test))]
 fn desktop_command_token(command: &str) -> Option<(String, usize)> {
-    desktop_command_token_with(command, &is_existing_file)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn desktop_command_token_with(
-    command: &str,
-    is_file: &dyn Fn(&str) -> bool,
-) -> Option<(String, usize)> {
     let mut decoded = Vec::new();
     let mut raw = command.char_indices();
     while let Some((offset, ch)) = raw.next() {
@@ -199,7 +204,6 @@ fn desktop_command_token_with(
     let mut executable = String::new();
     let mut end = 0;
     let mut closed = !quoted;
-    let mut first_ws = None;
     while let Some((ch, offset)) = chars.next() {
         if quoted && ch == '"' {
             end = offset;
@@ -210,7 +214,6 @@ fn desktop_command_token_with(
             break;
         }
         if !quoted && ch.is_whitespace() {
-            first_ws = Some((ch, offset));
             break;
         }
         end = offset;
@@ -237,86 +240,7 @@ fn desktop_command_token_with(
         };
         executable.push(ch);
     }
-    if !closed || executable.is_empty() {
-        return None;
-    }
-    // `auto-launch` writes unquoted Exec paths, so an install directory with
-    // spaces would otherwise be truncated at the first space. Extend across
-    // spaces only for absolute paths when no subsequent token starts a new
-    // path, option, or quoted argument.
-    if !quoted && executable.starts_with('/') && !is_activitywatch_executable(&executable) {
-        let mut candidate = executable.clone();
-        let mut cand_end = end;
-        // Keep the longest ActivityWatch-looking prefix: a directory can be
-        // named `aw` ("/My Apps/aw builds/aw-tauri"), so the first match may
-        // be only part of a directory name.
-        let mut best = None;
-        loop {
-            if is_file(&candidate) {
-                break;
-            }
-            let mut saw_ws = false;
-            if let Some((ch, offset)) = first_ws.take() {
-                saw_ws = true;
-                candidate.push(ch);
-                cand_end = offset;
-            }
-            while let Some(&(ch, offset)) = chars.peek() {
-                if !ch.is_whitespace() {
-                    break;
-                }
-                saw_ws = true;
-                candidate.push(ch);
-                cand_end = offset;
-                chars.next();
-            }
-            if !saw_ws {
-                break;
-            }
-            let Some(&(next_ch, _)) = chars.peek() else {
-                break;
-            };
-            if matches!(next_ch, '/' | '-' | '"' | '\'' | '\\' | '$' | '`') {
-                break;
-            }
-            let mut valid = true;
-            while let Some(&(ch, _)) = chars.peek() {
-                if ch.is_whitespace() {
-                    break;
-                }
-                let (ch, offset) = chars.next().unwrap();
-                cand_end = offset;
-                let ch = if ch == '%' {
-                    match chars.next() {
-                        Some(('%', offset)) => {
-                            cand_end = offset;
-                            '%'
-                        }
-                        _ => {
-                            valid = false;
-                            break;
-                        }
-                    }
-                } else if matches!(ch, '"' | '\\' | '$' | '`' | '\'') {
-                    valid = false;
-                    break;
-                } else {
-                    ch
-                };
-                candidate.push(ch);
-            }
-            if !valid {
-                break;
-            }
-            if is_activitywatch_executable(&candidate) {
-                best = Some((candidate.clone(), cand_end));
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-    }
-    Some((executable, end))
+    (closed && !executable.is_empty()).then_some((executable, end))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1119,76 +1043,17 @@ mod tests {
     }
 
     #[test]
-    fn unquoted_desktop_path_with_spaces_is_read_whole() {
-        for exe in [
-            "/home/user/My Apps/aw-tauri",
-            "/home/user/My Apps/aw-Activity Watch.AppImage",
-        ] {
-            let (got, end) = super::desktop_command_token(&format!("{exe} ")).unwrap();
-            assert_eq!(got, exe);
-            assert_eq!(end, exe.len());
-
-            let with_args = format!("{exe} --mini --port 5700");
-            assert_eq!(
-                super::desktop_command_token(&with_args),
-                Some((exe.to_string(), exe.len()))
-            );
-            assert_eq!(
-                super::replace_desktop_command(&with_args, "/new/aw-tauri"),
-                Some("\"/new/aw-tauri\" --mini --port 5700".to_string())
-            );
-        }
-
-        // Wrappers must still be refused.
-        for wrapper in [
-            "/usr/bin/env /old/aw-tauri --mini",
-            "/opt/custom-launcher /old/aw.AppImage --mini",
-            "env WEBKIT_DISABLE_DMABUF_RENDERER=1 /old/aw.AppImage --mini",
-        ] {
-            assert_eq!(
-                super::replace_desktop_command(wrapper, "/new/aw-tauri"),
-                None,
-                "{wrapper}"
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn wrapper_that_is_an_existing_file_is_never_extended_over_its_arguments() {
-        // Review findings on aw-tauri#383: a wrapper followed by a relative
-        // path whose basename is an ActivityWatch executable was read as one
-        // spaced path, silently dropping the wrapper on refresh.
-        let home = temp_home();
-        let wrapper = home.join("gamemoderun");
-        std::fs::write(&wrapper, "").unwrap();
-        let wrapper = wrapper.to_str().unwrap();
-        for tail in [
-            "./aw-tauri --mini",
-            "bin/aw-tauri --mini",
-            "apps/aw.AppImage",
-        ] {
-            let command = format!("{wrapper} {tail}");
-            assert_eq!(
-                super::replace_desktop_command(&command, "/new/aw-tauri"),
-                None,
-                "{command}"
-            );
-            assert_eq!(
-                super::desktop_command_token(&command).map(|(path, _)| path),
-                Some(wrapper.to_string()),
-                "{command}"
-            );
-        }
-        // A directory with spaces (not a file) is still read whole.
-        let dir = home.join("My Apps");
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = format!("{}/aw-tauri", dir.display());
+    fn bare_windows_wrapper_name_is_never_extended_over_its_arguments() {
+        // aw-tauri#383 review: PATH-resolved wrapper followed by a relative path.
+        let command = r"launcher apps\aw-tauri.exe --mini";
         assert_eq!(
-            super::desktop_command_token(&format!("{exe} --mini")),
-            Some((exe.clone(), exe.len()))
+            super::windows_command_token_with(command, &|_: &str| false),
+            Some(("launcher".to_string(), "launcher".len()))
         );
-        std::fs::remove_dir_all(&home).ok();
+        assert_eq!(
+            super::replace_windows_command(command, r"C:\new\aw-tauri.exe"),
+            None
+        );
     }
 
     #[test]
@@ -1208,20 +1073,10 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_named_like_the_executable_does_not_end_the_path_early() {
+    fn a_windows_directory_named_like_the_executable_does_not_end_the_path_early() {
         // Review finding on aw-tauri#383: the scan stopped at the first prefix
         // whose basename looked like ActivityWatch, so a directory named `aw`
-        // truncated the path and left `builds/aw-tauri` behind as an argument.
-        let exe = "/home/user/My Apps/aw builds/aw-tauri";
-        let command = format!("{exe} --mini");
-        assert_eq!(
-            super::desktop_command_token_with(&command, &|_: &str| false),
-            Some((exe.to_string(), exe.len()))
-        );
-        assert_eq!(
-            super::replace_desktop_command(&command, "/new/aw-tauri"),
-            Some("\"/new/aw-tauri\" --mini".to_string())
-        );
+        // truncated the path and left `builds\aw-tauri.exe` behind as an argument.
         let exe = r"C:\My Apps\aw builds\aw-tauri.exe";
         let command = format!("{exe} --mini");
         assert_eq!(
