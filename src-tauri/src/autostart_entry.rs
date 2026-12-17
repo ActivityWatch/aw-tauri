@@ -90,16 +90,18 @@ fn unquoted_windows_activitywatch_end(
     is_file: &dyn Fn(&str) -> bool,
 ) -> Option<usize> {
     let mut pos = 0;
+    // Longest match wins: a directory can be named `aw` (`C:\My Apps\aw builds\aw-tauri.exe`).
+    let mut best = None;
     while pos < trimmed.len() {
         let rest = &trimmed[pos..];
         let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token_end = pos + token_len;
         let candidate = &trimmed[..token_end];
         if is_activitywatch_executable(candidate) {
-            return Some(token_end);
+            best = Some(token_end);
         }
         if is_file(candidate) || is_file(&format!("{candidate}.exe")) {
-            return None;
+            return best;
         }
         let token = &rest[..token_len];
         let lower = token.to_ascii_lowercase();
@@ -107,11 +109,11 @@ fn unquoted_windows_activitywatch_end(
             .iter()
             .any(|ext| lower.ends_with(ext))
         {
-            return None;
+            return best;
         }
         let after_ws = trimmed[token_end..].trim_start();
         if after_ws.is_empty() {
-            return None;
+            return best;
         }
         let bytes = after_ws.as_bytes();
         let starts_drive = bytes.len() >= 3
@@ -119,11 +121,11 @@ fn unquoted_windows_activitywatch_end(
             && bytes[1] == b':'
             && matches!(bytes[2], b'\\' | b'/');
         if starts_drive || after_ws.starts_with(['-', '/', '\\', '"', '\'']) {
-            return None;
+            return best;
         }
         pos = trimmed.len() - after_ws.len();
     }
-    None
+    best
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -245,6 +247,10 @@ fn desktop_command_token_with(
     if !quoted && executable.starts_with('/') && !is_activitywatch_executable(&executable) {
         let mut candidate = executable.clone();
         let mut cand_end = end;
+        // Keep the longest ActivityWatch-looking prefix: a directory can be
+        // named `aw` ("/My Apps/aw builds/aw-tauri"), so the first match may
+        // be only part of a directory name.
+        let mut best = None;
         loop {
             if is_file(&candidate) {
                 break;
@@ -303,8 +309,11 @@ fn desktop_command_token_with(
                 break;
             }
             if is_activitywatch_executable(&candidate) {
-                return Some((candidate, cand_end));
+                best = Some((candidate.clone(), cand_end));
             }
+        }
+        if best.is_some() {
+            return best;
         }
     }
     Some((executable, end))
@@ -1195,6 +1204,33 @@ mod tests {
         assert_eq!(
             super::windows_command_token_with(command, &|_: &str| false),
             Some((exe.to_string(), exe.len()))
+        );
+    }
+
+    #[test]
+    fn a_directory_named_like_the_executable_does_not_end_the_path_early() {
+        // Review finding on aw-tauri#383: the scan stopped at the first prefix
+        // whose basename looked like ActivityWatch, so a directory named `aw`
+        // truncated the path and left `builds/aw-tauri` behind as an argument.
+        let exe = "/home/user/My Apps/aw builds/aw-tauri";
+        let command = format!("{exe} --mini");
+        assert_eq!(
+            super::desktop_command_token_with(&command, &|_: &str| false),
+            Some((exe.to_string(), exe.len()))
+        );
+        assert_eq!(
+            super::replace_desktop_command(&command, "/new/aw-tauri"),
+            Some("\"/new/aw-tauri\" --mini".to_string())
+        );
+        let exe = r"C:\My Apps\aw builds\aw-tauri.exe";
+        let command = format!("{exe} --mini");
+        assert_eq!(
+            super::windows_command_token_with(&command, &|_: &str| false),
+            Some((exe.to_string(), exe.len()))
+        );
+        assert_eq!(
+            super::replace_windows_command(&command, r"C:\New\aw-tauri.exe"),
+            Some(r#""C:\New\aw-tauri.exe" --mini"#.to_string())
         );
     }
 
