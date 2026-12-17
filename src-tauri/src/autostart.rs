@@ -51,6 +51,12 @@ pub fn is_registered(app: &AppHandle) -> Result<bool, String> {
         .autolaunch()
         .is_enabled()
         .map_err(|e| format!("Failed to read autostart state: {e}"))?;
+    // The plugin only checks that the Linux entry exists. A startup manager
+    // disables it in place (`Hidden=true`), and nothing starts at login then.
+    #[cfg(target_os = "linux")]
+    let registered = registered
+        && !dirs::home_dir()
+            .is_some_and(|home| linux_entry_hidden_in(&home, &autostart_entry_name(app)));
     set_cached(registered);
     Ok(registered)
 }
@@ -411,6 +417,16 @@ fn migrate_legacy_file_if_owned(
         fs::remove_file(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))
     })
     .map(Some)
+}
+
+/// Whether the XDG autostart entry of `app_name` below `home` exists and is
+/// disabled in place. An unreadable entry counts as not hidden.
+#[cfg(target_os = "linux")]
+fn linux_entry_hidden_in(home: &Path, app_name: &str) -> bool {
+    let path = home
+        .join(".config/autostart")
+        .join(format!("{app_name}.desktop"));
+    fs::read_to_string(path).is_ok_and(|contents| is_entry_hidden(&contents))
 }
 
 /// Returns `true` when the file contents indicate the entry has been disabled
@@ -1116,6 +1132,33 @@ auto_download = false
             "owned disabled entry should be removed and report was_enabled=false"
         );
         assert!(!path.exists(), "disabled leftover should still be deleted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_entry_hidden_in_reads_the_named_entry() {
+        let home = std::env::temp_dir().join(format!("awt-hidden-375-{}", std::process::id()));
+        let dir = home.join(".config/autostart");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aw-tauri.desktop");
+
+        // Missing entry: not hidden (the plugin reports it unregistered anyway).
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri"));
+
+        fs::write(&file, "[Desktop Entry]\nExec=/usr/bin/aw-tauri\n").unwrap();
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri"));
+
+        // ActivityWatch/aw-tauri#375: a startup manager disabled it in place.
+        fs::write(
+            &file,
+            "[Desktop Entry]\nExec=/usr/bin/aw-tauri\nHidden=true\n",
+        )
+        .unwrap();
+        assert!(super::linux_entry_hidden_in(&home, "aw-tauri"));
+        // Another profile's entry is not consulted.
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri-work"));
+
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
