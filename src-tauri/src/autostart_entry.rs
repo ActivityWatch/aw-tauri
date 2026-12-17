@@ -77,8 +77,18 @@ pub fn command_executable(command: &str) -> Option<String> {
     windows_command_token(command).map(|(executable, _)| executable)
 }
 
+/// A directory name can contain spaces, an existing file cannot be one: if a
+/// space-separated prefix is a real file (or, on Windows, resolves to one via an
+/// implied `.exe`), it is a wrapper and what follows is its argument.
+fn is_existing_file(path: &str) -> bool {
+    Path::new(path).is_file()
+}
+
 #[cfg(any(not(target_os = "linux"), test))]
-fn unquoted_windows_activitywatch_end(trimmed: &str) -> Option<usize> {
+fn unquoted_windows_activitywatch_end(
+    trimmed: &str,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Option<usize> {
     let mut pos = 0;
     while pos < trimmed.len() {
         let rest = &trimmed[pos..];
@@ -87,6 +97,9 @@ fn unquoted_windows_activitywatch_end(trimmed: &str) -> Option<usize> {
         let candidate = &trimmed[..token_end];
         if is_activitywatch_executable(candidate) {
             return Some(token_end);
+        }
+        if is_file(candidate) || is_file(&format!("{candidate}.exe")) {
+            return None;
         }
         let token = &rest[..token_len];
         let lower = token.to_ascii_lowercase();
@@ -115,12 +128,20 @@ fn unquoted_windows_activitywatch_end(trimmed: &str) -> Option<usize> {
 
 #[cfg(any(not(target_os = "linux"), test))]
 fn windows_command_token(command: &str) -> Option<(String, usize)> {
+    windows_command_token_with(command, &is_existing_file)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn windows_command_token_with(
+    command: &str,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Option<(String, usize)> {
     let trimmed = command.trim_start();
     let start = command.len() - trimmed.len();
     let (executable, end) = if let Some(rest) = trimmed.strip_prefix('"') {
         let end = rest.find('"')?;
         (rest[..end].to_string(), end + 2)
-    } else if let Some(end) = unquoted_windows_activitywatch_end(trimmed) {
+    } else if let Some(end) = unquoted_windows_activitywatch_end(trimmed, is_file) {
         (trimmed[..end].to_string(), end)
     } else {
         let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
@@ -138,6 +159,14 @@ fn windows_command_token(command: &str) -> Option<(String, usize)> {
 /// byte offsets so replacement never changes the argument suffix.
 #[cfg(any(target_os = "linux", test))]
 fn desktop_command_token(command: &str) -> Option<(String, usize)> {
+    desktop_command_token_with(command, &is_existing_file)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_command_token_with(
+    command: &str,
+    is_file: &dyn Fn(&str) -> bool,
+) -> Option<(String, usize)> {
     let mut decoded = Vec::new();
     let mut raw = command.char_indices();
     while let Some((offset, ch)) = raw.next() {
@@ -217,6 +246,9 @@ fn desktop_command_token(command: &str) -> Option<(String, usize)> {
         let mut candidate = executable.clone();
         let mut cand_end = end;
         loop {
+            if is_file(&candidate) {
+                break;
+            }
             let mut saw_ws = false;
             if let Some((ch, offset)) = first_ws.take() {
                 saw_ws = true;
@@ -1110,6 +1142,59 @@ mod tests {
                 "{wrapper}"
             );
         }
+    }
+
+    #[test]
+    fn wrapper_that_is_an_existing_file_is_never_extended_over_its_arguments() {
+        // Review findings on aw-tauri#383: a wrapper followed by a relative
+        // path whose basename is an ActivityWatch executable was read as one
+        // spaced path, silently dropping the wrapper on refresh.
+        let home = temp_home();
+        let wrapper = home.join("gamemoderun");
+        std::fs::write(&wrapper, "").unwrap();
+        let wrapper = wrapper.to_str().unwrap();
+        for tail in [
+            "./aw-tauri --mini",
+            "bin/aw-tauri --mini",
+            "apps/aw.AppImage",
+        ] {
+            let command = format!("{wrapper} {tail}");
+            assert_eq!(
+                super::replace_desktop_command(&command, "/new/aw-tauri"),
+                None,
+                "{command}"
+            );
+            assert_eq!(
+                super::desktop_command_token(&command).map(|(path, _)| path),
+                Some(wrapper.to_string()),
+                "{command}"
+            );
+        }
+        // A directory with spaces (not a file) is still read whole.
+        let dir = home.join("My Apps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = format!("{}/aw-tauri", dir.display());
+        assert_eq!(
+            super::desktop_command_token(&format!("{exe} --mini")),
+            Some((exe.clone(), exe.len()))
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn windows_extensionless_wrapper_resolving_to_a_file_is_refused() {
+        let is_file = |p: &str| p == r"C:\tools\launcher.exe";
+        let command = r"C:\tools\launcher sub\aw-tauri.exe --mini";
+        assert_eq!(
+            super::windows_command_token_with(command, &is_file),
+            Some((r"C:\tools\launcher".to_string(), r"C:\tools\launcher".len()))
+        );
+        // Without such a file it is a spaced directory and is read whole.
+        let exe = r"C:\tools\launcher sub\aw-tauri.exe";
+        assert_eq!(
+            super::windows_command_token_with(command, &|_: &str| false),
+            Some((exe.to_string(), exe.len()))
+        );
     }
 
     fn temp_home() -> PathBuf {
