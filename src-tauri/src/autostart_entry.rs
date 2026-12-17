@@ -39,7 +39,32 @@ pub fn expected_registered_path_with(
     appimage: Option<PathBuf>,
     current_exe: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    appimage.or(current_exe)
+    // `APPIMAGE` is inherited: a deb/rpm build started from a terminal inside
+    // another AppImage sees that application's path. Only an executable inside
+    // an AppImage mount is ours to describe by the image path.
+    let in_mount = current_exe.as_deref().is_some_and(is_appimage_mount);
+    appimage.filter(|_| in_mount).or(current_exe)
+}
+
+/// Whether `exe` runs from an AppImage mount (`$TMPDIR/.mount_*/...`).
+pub fn is_appimage_mount(exe: &Path) -> bool {
+    exe.components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with(".mount_"))
+}
+
+/// Drops an `APPIMAGE` inherited from another application, so neither
+/// `tauri-plugin-autostart` (which registers `$APPIMAGE` as the autostart
+/// executable) nor the modules we spawn take it as this build's path. Must run
+/// at the very start of `main`, before any threads are spawned.
+pub fn drop_foreign_appimage_env() {
+    if !cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_none() {
+        return;
+    }
+    // If the executable can't be resolved, keep the variable: that is the
+    // existing behaviour for a real AppImage run.
+    if matches!(std::env::current_exe(), Ok(exe) if !is_appimage_mount(&exe)) {
+        std::env::remove_var("APPIMAGE");
+    }
 }
 
 /// The executable the OS autostart entry runs, as a path string.
@@ -458,7 +483,7 @@ fn windows_registered_executable(app_name: &str) -> Option<String> {
 mod tests {
     use super::{
         command_executable, desktop_exec, executable_matches_path, expected_registered_path_with,
-        plist_program_arguments,
+        is_appimage_mount, plist_program_arguments,
     };
     use std::path::{Path, PathBuf};
 
@@ -863,6 +888,23 @@ mod tests {
         let expected =
             expected_registered_path_with(None, Some(PathBuf::from("/usr/bin/aw-tauri")));
         assert_eq!(expected, Some(PathBuf::from("/usr/bin/aw-tauri")));
+    }
+
+    #[test]
+    fn foreign_appimage_env_is_not_taken_as_our_path() {
+        // A deb/rpm build started from a terminal inside another AppImage
+        // inherits that application's APPIMAGE.
+        let expected = expected_registered_path_with(
+            Some(PathBuf::from("/opt/Editor.AppImage")),
+            Some(PathBuf::from("/usr/bin/aw-tauri")),
+        );
+        assert_eq!(expected, Some(PathBuf::from("/usr/bin/aw-tauri")));
+
+        // A nested binary inside the mount still counts as an AppImage run.
+        assert!(is_appimage_mount(Path::new(
+            "/tmp/.mount_aw1234/usr/bin/aw-tauri"
+        )));
+        assert!(!is_appimage_mount(Path::new("/usr/bin/aw-tauri")));
     }
 
     #[cfg(target_os = "linux")]
