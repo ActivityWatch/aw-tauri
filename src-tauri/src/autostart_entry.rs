@@ -114,14 +114,10 @@ fn unquoted_windows_activitywatch_end(
             best = Some(token_end);
         }
         if is_file(candidate) || is_file(&format!("{candidate}.exe")) {
-            // An existing file ends the scan. If it is not itself the ActivityWatch
-            // executable it is a wrapper, and an earlier `aw`-named directory
-            // prefix must not be reported as the executable.
-            return if is_activitywatch_executable(candidate) {
-                best
-            } else {
-                None
-            };
+            // An existing file ends the scan and IS the executable. If it is not
+            // ActivityWatch it is a wrapper, so the caller refuses it; an earlier
+            // `aw`-named directory prefix must never stand in for it.
+            return Some(token_end);
         }
         let token = &rest[..token_len];
         let lower = token.to_ascii_lowercase();
@@ -129,13 +125,8 @@ fn unquoted_windows_activitywatch_end(
             .iter()
             .any(|ext| lower.ends_with(ext))
         {
-            // Same rule as an existing file: a non-ActivityWatch executable is a
-            // wrapper, so an earlier `aw`-named directory prefix is not the answer.
-            return if is_activitywatch_executable(candidate) {
-                best
-            } else {
-                None
-            };
+            // Same rule as an existing file.
+            return Some(token_end);
         }
         let after_ws = trimmed[token_end..].trim_start();
         if after_ws.is_empty() {
@@ -1066,7 +1057,7 @@ mod tests {
         }] {
             assert_eq!(
                 super::windows_command_token_with(command, is_file).map(|(path, _)| path),
-                Some(r"C:\My".to_string())
+                Some(r"C:\My Apps\aw builds\launcher.exe".to_string())
             );
         }
     }
