@@ -118,7 +118,15 @@ pub(crate) fn resolve(
             return Ok(Resolved { port, notice: None });
         }
         Ok(false) => return Err(StartupError::port_conflict(requested)),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !explicit => e,
+        // Windows: SO_EXCLUSIVEADDRUSE also yields PermissionDenied (WSAEACCES),
+        // same as a Hyper-V reservation. Probe before treating it as reserved so
+        // a live same-profile server is a duplicate, not a second instance.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !explicit => {
+            if same_profile(requested) {
+                return Err(StartupError::activitywatch_running(requested));
+            }
+            e
+        }
         Err(e) => return Err(StartupError::from_port_check(requested, &e)),
     };
 
@@ -308,6 +316,39 @@ mod tests {
         let (r, saved) = run(&os, 5600, true, None);
         assert!(r.unwrap_err().is_port_conflict());
         assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn exclusive_same_profile_on_requested_port_is_a_duplicate_not_a_fallback() {
+        // Windows SO_EXCLUSIVEADDRUSE maps to PermissionDenied, same as a
+        // reservation. Probe requested before falling back so a live same-profile
+        // server is not split onto 5611.
+        let os = Os {
+            refused: [5600].into(),
+            aw: [5600].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, None);
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5600"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn exclusive_other_profile_on_requested_port_still_falls_back() {
+        let os = Os {
+            refused: [5600].into(),
+            aw: [5600].into(),
+            aw_profile: [(5600, "research".into())].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, None);
+        let r = r.unwrap();
+        assert_eq!(r.port, FALLBACK_PORTS[0]);
+        assert_eq!(saved, vec![FALLBACK_PORTS[0]]);
     }
 
     #[test]
