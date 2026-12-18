@@ -52,6 +52,7 @@ pub(crate) fn resolve_for_startup(
         saved_path
             .as_deref()
             .and_then(|path| read_saved(path, requested)),
+        !crate::profile::is_default(&crate::profile::current_profile()),
         &crate::is_port_available,
         &crate::server_error::probe_activitywatch,
         &mut |port| {
@@ -86,6 +87,7 @@ pub(crate) fn resolve(
     requested: u16,
     explicit: bool,
     saved: Option<u16>,
+    is_named_profile: bool,
     can_bind: &dyn Fn(u16) -> io::Result<bool>,
     is_activitywatch: &dyn Fn(u16) -> bool,
     remember: &mut dyn FnMut(u16),
@@ -125,8 +127,11 @@ pub(crate) fn resolve(
                     notice: Some(notice_text(requested, port)),
                 });
             }
-            // Never start a second server beside a live ActivityWatch: it would split the data.
-            Ok(false) if is_activitywatch(port) => {
+            // Never start a second server beside a live ActivityWatch for the same
+            // profile: it would split the data. Named profiles run side by side with
+            // separate databases, so only their own saved fallback port is a duplicate;
+            // another ActivityWatch on an unsaved candidate is skipped.
+            Ok(false) if is_activitywatch(port) && (!is_named_profile || Some(port) == saved) => {
                 return Err(StartupError::activitywatch_running(port))
             }
             // Held by something else, or refused too: try the next one.
@@ -168,11 +173,22 @@ mod tests {
         explicit: bool,
         saved: Option<u16>,
     ) -> (Result<Resolved, StartupError>, Vec<u16>) {
+        run_profile(os, requested, explicit, saved, false)
+    }
+
+    fn run_profile(
+        os: &Os,
+        requested: u16,
+        explicit: bool,
+        saved: Option<u16>,
+        is_named_profile: bool,
+    ) -> (Result<Resolved, StartupError>, Vec<u16>) {
         let remembered = RefCell::new(Vec::new());
         let result = resolve(
             requested,
             explicit,
             saved,
+            is_named_profile,
             &|p| {
                 if os.refused.contains(&p) {
                     Err(denied())
@@ -326,6 +342,37 @@ mod tests {
         let (r, saved) = run(&os, 5600, false, None);
         assert_eq!(r.unwrap().port, 25600);
         assert_eq!(saved, vec![25600]);
+    }
+
+    #[test]
+    fn named_profile_skips_fallback_port_held_by_another_activitywatch() {
+        let os = Os {
+            refused: [5601].into(),
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run_profile(&os, 5601, false, None, true);
+        let r = r.unwrap();
+        assert_eq!(r.port, 15600);
+        assert_eq!(saved, vec![15600]);
+    }
+
+    #[test]
+    fn named_profile_still_aborts_when_its_own_saved_port_has_activitywatch() {
+        let os = Os {
+            refused: [5601].into(),
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run_profile(&os, 5601, false, Some(5611), true);
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
     }
 
     #[test]
