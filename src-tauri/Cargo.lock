@@ -486,6 +486,7 @@ dependencies = [
  "rust-embed",
  "rust-embed-impl",
  "rust-embed-utils",
+ "semver",
  "serde",
  "serde_json",
  "shell-words",
