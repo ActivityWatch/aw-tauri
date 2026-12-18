@@ -29,12 +29,13 @@ pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::
         .unwrap_or_else(|| "config.toml".into());
     let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
 
+    let original = fs::metadata(&target).ok();
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let mut file = create_tmp(&tmp, original.as_ref())?;
         file.write_all(contents.as_ref())?;
         file.sync_all()?;
         drop(file);
-        if let Ok(meta) = fs::metadata(&target) {
+        if let Some(meta) = &original {
             fs::set_permissions(&tmp, meta.permissions())?;
         }
         fs::rename(&tmp, &target)
@@ -43,6 +44,27 @@ pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Creates the temp file for [`write_atomic`] so the config contents are never
+/// readable by more users than the original allows: on Unix it is created with
+/// the original's mode (still masked by the umask) instead of the default 0666.
+/// A temp file left by a killed earlier run is removed first, since opening an
+/// existing file keeps its old mode.
+fn create_tmp(tmp: &Path, original: Option<&fs::Metadata>) -> std::io::Result<fs::File> {
+    let _ = fs::remove_file(tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(meta) = original {
+            options.mode(meta.permissions().mode() & 0o7777);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = original;
+    options.open(tmp)
 }
 
 /// Follows `path` through any chain of symlinks to the file it names, whether or
@@ -453,7 +475,7 @@ pub(crate) fn set_module_autostart_from(
 
 #[cfg(test)]
 mod tests {
-    use super::{set_module_autostart, set_module_autostart_from, write_atomic};
+    use super::{create_tmp, set_module_autostart, set_module_autostart_from, write_atomic};
     use crate::{write_formatted_config, AutostartConfig, ModuleEntry, UpdatesConfig, UserConfig};
 
     /// A unique scratch dir under the system temp dir; never the real config dir.
@@ -886,6 +908,35 @@ aw-watcher-input = "--poll-time 60"
                 "first run"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_is_never_wider_than_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("tmpmode");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "secret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let original = std::fs::metadata(&path).unwrap();
+
+        // A fresh temp file starts with the original's mode, not the umask default.
+        let tmp = dir.join(".config.toml.tmp-1");
+        drop(create_tmp(&tmp, Some(&original)).unwrap());
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "temp file mode {mode:o}");
+
+        // A world-readable temp file left by a killed run is replaced, not reused.
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(create_tmp(&tmp, Some(&original)).unwrap());
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "reused temp file mode {mode:o}");
+
+        // The final file keeps the original mode.
+        write_atomic(&path, "updated").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
