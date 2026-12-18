@@ -108,7 +108,10 @@ pub(crate) fn resolve(
             let port = match saved.filter(|_| !explicit) {
                 Some(port) => match can_bind(port) {
                     Ok(true) => port,
-                    Ok(false) if same_profile(port) => {
+                    // PermissionDenied (Windows exclusive bind) is the same
+                    // duplicate as Ok(false): probe, don't silently return to
+                    // the requested port and start a second server.
+                    _ if same_profile(port) => {
                         return Err(StartupError::activitywatch_running(port))
                     }
                     _ => requested,
@@ -146,7 +149,9 @@ pub(crate) fn resolve(
             // Same profile on this port is a duplicate and would split the data.
             // A different profile is skipped so both instances can run. An older
             // server with no profile field is treated as "default".
-            Ok(false) if same_profile(port) => {
+            // Windows SO_EXCLUSIVEADDRUSE is PermissionDenied, same as a
+            // reservation, so probe Err the same way as Ok(false).
+            Ok(false) | Err(_) if same_profile(port) => {
                 return Err(StartupError::activitywatch_running(port))
             }
             // Held by something else, another profile, or refused: try the next one.
@@ -349,6 +354,74 @@ mod tests {
         let r = r.unwrap();
         assert_eq!(r.port, FALLBACK_PORTS[0]);
         assert_eq!(saved, vec![FALLBACK_PORTS[0]]);
+    }
+
+    #[test]
+    fn exclusive_same_profile_on_saved_fallback_is_a_duplicate_not_a_new_port() {
+        // P1: requested 5600 is reserved; the earlier instance holds saved
+        // 5611 with SO_EXCLUSIVEADDRUSE (PermissionDenied, not Ok(false)).
+        // Skipping without a same-profile probe would pick 15600, overwrite
+        // the saved file, and split the data.
+        let os = Os {
+            refused: [5600, 5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, Some(5611));
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn exclusive_same_profile_on_unsaved_fallback_candidate_is_a_duplicate() {
+        let os = Os {
+            refused: [5600, 5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, None);
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn exclusive_same_profile_on_saved_port_when_requested_is_free_is_a_duplicate() {
+        // Requested 5600 binds; saved 5611 is exclusive-held by this profile.
+        // Returning to 5600 would start a second server beside the first.
+        let os = Os {
+            refused: [5611].into(),
+            aw: [5611].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, Some(5611));
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn exclusive_other_profile_on_fallback_candidate_is_skipped() {
+        let os = Os {
+            refused: [5600, 5611].into(),
+            aw: [5611].into(),
+            aw_profile: [(5611, "research".into())].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, Some(5611));
+        let r = r.unwrap();
+        assert_eq!(r.port, 15600);
+        assert_eq!(saved, vec![15600]);
     }
 
     #[test]
