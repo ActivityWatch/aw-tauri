@@ -1081,8 +1081,16 @@ pub(crate) fn with_installer_update_opt_out(
     config
 }
 
+fn remove_installer_marker(marker_path: &Path) {
+    if let Err(e) = std::fs::remove_file(marker_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Failed to remove installer marker {:?}: {}", marker_path, e);
+        }
+    }
+}
+
 /// Writes the first-run `config.toml`. The installer marker seeds
-/// `updates.check = false` here only, and is consumed once that value is
+/// `updates.check = false` here, and is consumed once that value is
 /// persisted, so later edits to `config.toml` are never overridden by it.
 fn write_first_run_config(config_path: &Path, marker_path: &Path) -> UserConfig {
     // First run records the resolved watchers explicitly so the new
@@ -1093,10 +1101,45 @@ fn write_first_run_config(config_path: &Path, marker_path: &Path) -> UserConfig 
     let config = with_installer_update_opt_out(config, marker_path.is_file());
     create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
     write_formatted_config(&config, config_path).expect("Failed to write config file");
-    if let Err(e) = std::fs::remove_file(marker_path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            warn!("Failed to remove installer marker {:?}: {}", marker_path, e);
-        }
+    remove_installer_marker(marker_path);
+    config
+}
+
+/// Applies the installer marker to a config that already exists (the user
+/// unchecked "Check for updates" while upgrading or reinstalling). The opt-out is
+/// written into `config.toml` through `toml_edit` (comments and other keys stay)
+/// and the marker is consumed, so it is a one-shot instruction: a later hand edit
+/// of `check` sticks, and a stale marker cannot re-apply after a config reset.
+/// A config that cannot be parsed or written is left untouched and keeps the
+/// marker; the opt-out still holds for this run.
+fn apply_installer_marker_to_existing_config(
+    config_path: &Path,
+    marker_path: &Path,
+    config: UserConfig,
+) -> UserConfig {
+    if !marker_path.is_file() {
+        return config;
+    }
+    let config = with_installer_update_opt_out(config, true);
+    let persisted = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|source| source.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|mut doc| {
+            let updates = doc
+                .entry("updates")
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()?;
+            updates.insert("check", toml_edit::value(false));
+            Some(doc.to_string())
+        })
+        .map(|edited| config_edit::write_atomic(config_path, edited).is_ok())
+        .unwrap_or(false);
+    if persisted {
+        remove_installer_marker(marker_path);
+    } else {
+        warn!(
+            "Could not persist the installer update opt-out; keeping the marker for the next start"
+        );
     }
     config
 }
@@ -1104,9 +1147,10 @@ fn write_first_run_config(config_path: &Path, marker_path: &Path) -> UserConfig 
 pub(crate) fn get_config() -> &'static UserConfig {
     CONFIG.get_or_init(|| {
         let config_path = get_config_path();
+        let marker_path = config_path.with_file_name(INSTALLER_DISABLE_UPDATE_CHECK);
         if config_path.exists() {
             FIRST_RUN.set(false).expect("Failed to set FIRST_RUN");
-            load_existing_config(&config_path, || {
+            let config = load_existing_config(&config_path, || {
                 if !is_daemon_mode() && !is_mini_mode() {
                     let app = get_app_handle();
                     app.dialog()
@@ -1115,10 +1159,10 @@ pub(crate) fn get_config() -> &'static UserConfig {
                         .title("Error")
                         .show(|_| {});
                 }
-            })
+            });
+            apply_installer_marker_to_existing_config(&config_path, &marker_path, config)
         } else {
             FIRST_RUN.set(true).expect("failed to set FIRST_RUN");
-            let marker_path = config_path.with_file_name(INSTALLER_DISABLE_UPDATE_CHECK);
             write_first_run_config(&config_path, &marker_path)
         }
     })
@@ -1984,10 +2028,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        already_running_message, build_dashboard_url, default_linux_modules,
-        export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
-        rejected_launch_message, update_prompt_body, with_installer_update_opt_out,
-        write_first_run_config, UserConfig,
+        already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
+        default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
+        parse_config_bytes, rejected_launch_message, update_prompt_body,
+        with_installer_update_opt_out, write_first_run_config, UserConfig,
     };
 
     #[test]
@@ -2050,24 +2094,96 @@ mod tests {
     }
 
     #[test]
-    fn loading_existing_config_ignores_marker_and_leaves_file_unchanged() {
+    fn existing_config_gets_marker_persisted_once_then_hand_edit_sticks() {
         let dir = marker_test_dir("existing");
         let config_path = dir.join("config.toml");
         let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
-        // User opted out at install, then later re-enabled checks by hand.
-        std::fs::write(&marker, "").unwrap();
-        write_first_run_config(&config_path, &marker);
-        let mut edited = std::fs::read_to_string(&config_path).unwrap();
-        assert!(edited.contains("check = false"));
-        edited = edited.replacen("check = false", "check = true", 1);
-        std::fs::write(&config_path, &edited).unwrap();
-        // A stale marker (e.g. reinstall) must not override the explicit edit.
+        std::fs::write(
+            &config_path,
+            "# my notes\nport = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n\n[updates]\ncheck = true\n",
+        )
+        .unwrap();
+        // Upgrade or reinstall over an existing install, user opted out.
         std::fs::write(&marker, "").unwrap();
 
         let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
 
-        assert!(loaded.updates.check);
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), edited);
+        assert!(!config.updates.check);
+        assert!(!marker.exists(), "marker must be consumed once persisted");
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("# my notes"), "{on_disk}");
+        assert!(on_disk.contains("check = false"), "{on_disk}");
+
+        // The user re-enables checks by hand; with the marker gone it sticks.
+        std::fs::write(
+            &config_path,
+            on_disk.replace("check = false", "check = true"),
+        )
+        .unwrap();
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+        assert!(config.updates.check);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_without_updates_table_gets_one() {
+        let dir = marker_test_dir("no-updates-table");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(
+            &config_path,
+            "port = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n",
+        )
+        .unwrap();
+        std::fs::write(&marker, "").unwrap();
+
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(!config.updates.check);
+        let reloaded = load_existing_config(&config_path, || panic!("config must parse"));
+        assert!(!reloaded.updates.check);
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_without_marker_is_left_unchanged() {
+        let dir = marker_test_dir("existing-no-marker");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        let original = "port = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n\n[updates]\ncheck = true\n";
+        std::fs::write(&config_path, original).unwrap();
+
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(config.updates.check);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_config_keeps_marker_and_file_but_opts_out_for_this_run() {
+        let dir = marker_test_dir("malformed");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(&config_path, "port = [oops").unwrap();
+        std::fs::write(&marker, "").unwrap();
+
+        let mut flagged = false;
+        let loaded = load_existing_config(&config_path, || flagged = true);
+        assert!(flagged);
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(!config.updates.check);
+        assert!(marker.exists(), "marker kept until it can be persisted");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "port = [oops"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
