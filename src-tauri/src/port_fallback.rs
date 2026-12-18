@@ -9,8 +9,8 @@
 //! - only a *refused* bind falls back; a port held by something else keeps the existing
 //!   conflict message,
 //! - an explicit `--port` (or `--testing`) is never overridden,
-//! - a candidate held by a running ActivityWatch stops startup instead of starting a second
-//!   server beside it,
+//! - a candidate held by the same profile's ActivityWatch stops startup instead of starting
+//!   a second server beside it; another profile is skipped so both can run,
 //! - the list is fixed so a client (the browser extension) can probe the same ports.
 use std::{io, path::Path, sync::OnceLock};
 
@@ -46,15 +46,21 @@ pub(crate) fn resolve_for_startup(
     let saved_path = crate::dirs::get_config_dir()
         .ok()
         .map(|d| d.join(SAVED_PORT_FILE));
+    let current_profile = crate::profile::current_profile();
     let resolved = resolve(
         requested,
         explicit,
         saved_path
             .as_deref()
             .and_then(|path| read_saved(path, requested)),
-        !crate::profile::is_default(&crate::profile::current_profile()),
+        &current_profile,
         &crate::is_port_available,
-        &crate::server_error::probe_activitywatch,
+        &|port| {
+            crate::server_error::probe_activitywatch_info(port).map(|info| {
+                info.profile
+                    .unwrap_or_else(|| crate::profile::DEFAULT_PROFILE.to_string())
+            })
+        },
         &mut |port| {
             if let Some(path) = &saved_path {
                 if let Err(e) = std::fs::write(path, format!("{requested} {port}")) {
@@ -87,20 +93,22 @@ pub(crate) fn resolve(
     requested: u16,
     explicit: bool,
     saved: Option<u16>,
-    is_named_profile: bool,
+    current_profile: &str,
     can_bind: &dyn Fn(u16) -> io::Result<bool>,
-    is_activitywatch: &dyn Fn(u16) -> bool,
+    live_profile: &dyn Fn(u16) -> Option<String>,
     remember: &mut dyn FnMut(u16),
 ) -> Result<Resolved, StartupError> {
+    let same_profile = |port: u16| live_profile(port).as_deref() == Some(current_profile);
     let refused = match can_bind(requested) {
         Ok(true) => {
             // A fallback chosen earlier for this port stays in use, even when the port is
             // free again: clients (the browser extension) were pointed at it. Never start
-            // beside a live ActivityWatch on it.
+            // beside a live ActivityWatch of this same profile on it. Another profile
+            // holding it is not a duplicate, so fall back to the now-free requested port.
             let port = match saved.filter(|_| !explicit) {
                 Some(port) => match can_bind(port) {
                     Ok(true) => port,
-                    Ok(false) if is_activitywatch(port) => {
+                    Ok(false) if same_profile(port) => {
                         return Err(StartupError::activitywatch_running(port))
                     }
                     _ => requested,
@@ -127,14 +135,13 @@ pub(crate) fn resolve(
                     notice: Some(notice_text(requested, port)),
                 });
             }
-            // Never start a second server beside a live ActivityWatch for the same
-            // profile: it would split the data. Named profiles run side by side with
-            // separate databases, so only their own saved fallback port is a duplicate;
-            // another ActivityWatch on an unsaved candidate is skipped.
-            Ok(false) if is_activitywatch(port) && (!is_named_profile || Some(port) == saved) => {
+            // Same profile on this port is a duplicate and would split the data.
+            // A different profile is skipped so both instances can run. An older
+            // server with no profile field is treated as "default".
+            Ok(false) if same_profile(port) => {
                 return Err(StartupError::activitywatch_running(port))
             }
-            // Held by something else, or refused too: try the next one.
+            // Held by something else, another profile, or refused: try the next one.
             Ok(false) | Err(_) => {}
         }
     }
@@ -164,6 +171,8 @@ mod tests {
         refused: HashSet<u16>,
         in_use: HashSet<u16>,
         aw: HashSet<u16>,
+        /// Profile reported by `/api/0/info`. Ports in `aw` default to "default".
+        aw_profile: HashMap<u16, String>,
         other_err: HashMap<u16, io::ErrorKind>,
     }
 
@@ -173,7 +182,7 @@ mod tests {
         explicit: bool,
         saved: Option<u16>,
     ) -> (Result<Resolved, StartupError>, Vec<u16>) {
-        run_profile(os, requested, explicit, saved, false)
+        run_profile(os, requested, explicit, saved, "default")
     }
 
     fn run_profile(
@@ -181,14 +190,14 @@ mod tests {
         requested: u16,
         explicit: bool,
         saved: Option<u16>,
-        is_named_profile: bool,
+        current_profile: &str,
     ) -> (Result<Resolved, StartupError>, Vec<u16>) {
         let remembered = RefCell::new(Vec::new());
         let result = resolve(
             requested,
             explicit,
             saved,
-            is_named_profile,
+            current_profile,
             &|p| {
                 if os.refused.contains(&p) {
                     Err(denied())
@@ -198,7 +207,14 @@ mod tests {
                     Ok(!os.in_use.contains(&p))
                 }
             },
-            &|p| os.aw.contains(&p),
+            &|p| {
+                os.aw.contains(&p).then(|| {
+                    os.aw_profile
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| "default".into())
+                })
+            },
             &mut |p| remembered.borrow_mut().push(p),
         );
         (result, remembered.into_inner())
@@ -352,26 +368,71 @@ mod tests {
             aw: [5611].into(),
             ..Default::default()
         };
-        let (r, saved) = run_profile(&os, 5601, false, None, true);
+        let (r, saved) = run_profile(&os, 5601, false, None, "research");
         let r = r.unwrap();
         assert_eq!(r.port, 15600);
         assert_eq!(saved, vec![15600]);
     }
 
     #[test]
-    fn named_profile_still_aborts_when_its_own_saved_port_has_activitywatch() {
+    fn named_profile_still_aborts_when_its_own_saved_port_has_the_same_profile() {
+        let os = Os {
+            refused: [5601].into(),
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            aw_profile: [(5611, "research".into())].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run_profile(&os, 5601, false, Some(5611), "research");
+        let message = r.unwrap_err().to_string();
+        assert!(
+            message.contains("already running") && message.contains("5611"),
+            "{message}"
+        );
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn default_profile_skips_fallback_held_by_a_named_profile() {
+        // P2: research already fell back to 5611; default's first candidate is 5611.
+        let os = Os {
+            refused: [5600].into(),
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            aw_profile: [(5611, "research".into())].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, None);
+        let r = r.unwrap();
+        assert_eq!(r.port, 15600);
+        assert_eq!(saved, vec![15600]);
+    }
+
+    #[test]
+    fn named_profile_skips_its_saved_port_when_another_profile_holds_it() {
         let os = Os {
             refused: [5601].into(),
             in_use: [5611].into(),
             aw: [5611].into(),
             ..Default::default()
         };
-        let (r, saved) = run_profile(&os, 5601, false, Some(5611), true);
-        let message = r.unwrap_err().to_string();
-        assert!(
-            message.contains("already running") && message.contains("5611"),
-            "{message}"
-        );
+        let (r, saved) = run_profile(&os, 5601, false, Some(5611), "research");
+        let r = r.unwrap();
+        assert_eq!(r.port, 15600);
+        assert_eq!(saved, vec![15600]);
+    }
+
+    #[test]
+    fn saved_port_held_by_another_profile_returns_to_the_free_requested_port() {
+        let os = Os {
+            in_use: [5611].into(),
+            aw: [5611].into(),
+            aw_profile: [(5611, "research".into())].into(),
+            ..Default::default()
+        };
+        let (r, saved) = run(&os, 5600, false, Some(5611));
+        let r = r.unwrap();
+        assert_eq!((r.port, r.notice), (5600, None));
         assert!(saved.is_empty());
     }
 
