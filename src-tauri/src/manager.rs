@@ -960,13 +960,19 @@ fn handle(
                                 }
                             } else {
                                 // Restart limit reached — update UI; no 4th log line (cap is 3).
-                                let mut state_guard = state_clone
-                                    .lock()
-                                    .expect("Failed to acquire manager_state lock");
-                                let Some(module) = state_guard.modules.get_mut(&name_clone) else {
-                                    return;
+                                // Release the manager lock before showing the alert: building its
+                                // window waits on the UI thread, which may itself be waiting for
+                                // this lock (Quit, module toggles), freezing the tray (#372).
+                                let stopped = {
+                                    let mut state_guard = state_clone
+                                        .lock()
+                                        .expect("Failed to acquire manager_state lock");
+                                    state_guard
+                                        .modules
+                                        .get_mut(&name_clone)
+                                        .is_some_and(|m| m.stop_after_restart_limit(generation))
                                 };
-                                if !module.stop_after_restart_limit(generation) {
+                                if !stopped {
                                     return;
                                 }
                                 show_module_warning(
