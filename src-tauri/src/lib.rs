@@ -1030,12 +1030,12 @@ fn default_linux_modules(awatcher_available: bool, is_wayland: bool) -> Vec<&'st
 #[cfg(all(unix, any(target_os = "linux", test)))]
 fn module_available(name: &str, discovery_paths: &[PathBuf]) -> bool {
     let path_var = env::var_os("PATH").unwrap_or_default();
-    let dirs = discovery_paths
+    let dirs: Vec<PathBuf> = discovery_paths
         .iter()
         .cloned()
         .chain(env::split_paths(&path_var))
         .collect();
-    manager::find_modules_in(dirs, &[]).contains_key(name)
+    manager::find_modules_in(&dirs, &[]).contains_key(name)
 }
 
 fn get_config_path() -> PathBuf {
