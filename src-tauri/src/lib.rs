@@ -1065,21 +1065,47 @@ fn load_existing_config(path: &Path, malformed: impl FnOnce()) -> UserConfig {
     }
 }
 
+/// Marker the Windows installer writes when the user unchecks
+/// "Check for updates automatically" before first run (so we do not have to
+/// pre-create `config.toml` and skip first-run defaults).
+pub(crate) const INSTALLER_DISABLE_UPDATE_CHECK: &str = "disable-update-check";
+
+fn installer_disabled_update_check() -> bool {
+    dirs::get_config_dir()
+        .map(|dir| dir.join(INSTALLER_DISABLE_UPDATE_CHECK).is_file())
+        .unwrap_or(false)
+}
+
+/// Honor the installer opt-out marker without replacing a missing config.
+pub(crate) fn with_installer_update_opt_out(
+    mut config: UserConfig,
+    marker_present: bool,
+) -> UserConfig {
+    if marker_present {
+        config.updates.check = false;
+    }
+    config
+}
+
 pub(crate) fn get_config() -> &'static UserConfig {
     CONFIG.get_or_init(|| {
         let config_path = get_config_path();
+        let opt_out = installer_disabled_update_check();
         if config_path.exists() {
             FIRST_RUN.set(false).expect("Failed to set FIRST_RUN");
-            load_existing_config(&config_path, || {
-                if !is_daemon_mode() && !is_mini_mode() {
-                    let app = get_app_handle();
-                    app.dialog()
-                        .message("Malformed config file. Using default config.")
-                        .kind(MessageDialogKind::Error)
-                        .title("Error")
-                        .show(|_| {});
-                }
-            })
+            with_installer_update_opt_out(
+                load_existing_config(&config_path, || {
+                    if !is_daemon_mode() && !is_mini_mode() {
+                        let app = get_app_handle();
+                        app.dialog()
+                            .message("Malformed config file. Using default config.")
+                            .kind(MessageDialogKind::Error)
+                            .title("Error")
+                            .show(|_| {});
+                    }
+                }),
+                opt_out,
+            )
         } else {
             FIRST_RUN.set(true).expect("failed to set FIRST_RUN");
 
@@ -1088,6 +1114,7 @@ pub(crate) fn get_config() -> &'static UserConfig {
             // absent list instead (see `write_formatted_config`).
             let mut config = UserConfig::default();
             config.autostart.modules_defaulted = false;
+            config = with_installer_update_opt_out(config, opt_out);
             create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
             write_formatted_config(&config, &config_path).expect("Failed to write config file");
             config
@@ -1957,8 +1984,20 @@ mod tests {
     use super::{
         already_running_message, build_dashboard_url, default_linux_modules,
         export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
-        rejected_launch_message, update_prompt_body, UserConfig,
+        rejected_launch_message, update_prompt_body, with_installer_update_opt_out, UserConfig,
     };
+
+    #[test]
+    fn installer_opt_out_marker_disables_update_check_without_touching_other_fields() {
+        let on = UserConfig::default();
+        assert!(on.updates.check);
+        let off = with_installer_update_opt_out(on.clone(), true);
+        assert!(!off.updates.check);
+        assert_eq!(off.updates.auto_download, on.updates.auto_download);
+        assert_eq!(off.port, on.port);
+        let kept = with_installer_update_opt_out(on.clone(), false);
+        assert!(kept.updates.check);
+    }
 
     #[test]
     fn open_external_only_hands_web_links_to_the_os() {
