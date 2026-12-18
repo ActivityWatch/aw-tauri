@@ -98,36 +98,48 @@ fn port_conflict_message(port: u16, activitywatch: bool) -> String {
     }
 }
 
+/// Shape of a successful `/api/0/info` probe. `profile` is present on current
+/// servers; older ones omit it and still count as ActivityWatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActivityWatchInfo {
+    pub profile: Option<String>,
+}
+
 pub(crate) fn probe_activitywatch(port: u16) -> bool {
-    let probe = || -> Option<bool> {
-        // Only inspect this loopback listener: never follow redirects or use
-        // environment proxies. A failed/unauthorized probe stays generic.
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(750))
-            .build()
-            .ok()?;
-        let response = client
-            .get(format!("http://127.0.0.1:{port}/api/0/info"))
-            .send()
-            .ok()?;
-        if !response.status().is_success() {
-            return Some(false);
-        }
-        let mut bytes = Vec::new();
-        response.take(4097).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 4096 {
-            return Some(false);
-        }
-        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        Some(
-            value["hostname"].is_string()
-                && value["version"].is_string()
-                && value["testing"].is_boolean(),
-        )
-    };
-    probe().unwrap_or(false)
+    probe_activitywatch_info(port).is_some()
+}
+
+pub(crate) fn probe_activitywatch_info(port: u16) -> Option<ActivityWatchInfo> {
+    // Only inspect this loopback listener: never follow redirects or use
+    // environment proxies. A failed/unauthorized probe stays generic.
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(750))
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/0/info"))
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if !(value["hostname"].is_string()
+        && value["version"].is_string()
+        && value["testing"].is_boolean())
+    {
+        return None;
+    }
+    Some(ActivityWatchInfo {
+        profile: value["profile"].as_str().map(str::to_string),
+    })
 }
 
 #[cfg(test)]
@@ -210,6 +222,26 @@ mod tests {
             },
         );
         assert!(!identified, "the probe must not follow redirects");
+    }
+
+    #[test]
+    fn probe_reads_profile_when_present_and_stays_activitywatch_without_it() {
+        with_response(
+            response(
+                r#"{"hostname":"local","version":"v0.14.0","testing":false,"profile":"research"}"#,
+            ),
+            |port| {
+                let info = probe_activitywatch_info(port).expect("identified");
+                assert_eq!(info.profile.as_deref(), Some("research"));
+            },
+        );
+        with_response(
+            response(r#"{"hostname":"local","version":"v0.14.0","testing":false}"#),
+            |port| {
+                let info = probe_activitywatch_info(port).expect("identified");
+                assert_eq!(info.profile, None);
+            },
+        );
     }
 
     #[test]
