@@ -165,9 +165,10 @@ pub fn get_log_path() -> Result<PathBuf, ()> {
 
 #[cfg(target_os = "linux")]
 pub fn get_runtime_dir() -> PathBuf {
-    // Linux: use XDG_RUNTIME_DIR or fallback to cache dir
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let dir = PathBuf::from(runtime_dir).join(appname()).join("aw-tauri");
+    // Linux: use XDG_RUNTIME_DIR or fallback to cache dir. `dirs` ignores an
+    // empty or relative value, as the XDG spec requires.
+    if let Some(runtime_dir) = dirs::runtime_dir() {
+        let dir = runtime_dir.join(appname()).join("aw-tauri");
         if fs::create_dir_all(&dir).is_ok() {
             return dir;
         }
@@ -332,10 +333,9 @@ pub fn get_discovery_paths() -> Vec<PathBuf> {
             discovery_paths.push(home_path.join("bin")); // ~/bin (traditional)
             discovery_paths.push(home_path.join(".local").join("bin")); // ~/.local/bin (modern XDG)
 
-            // XDG_DATA_HOME or ~/.local/share (user data)
-            let data_dir = std::env::var("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| home_path.join(".local").join("share"));
+            // XDG_DATA_HOME if absolute, else ~/.local/share (user data)
+            let data_dir =
+                dirs::data_dir().unwrap_or_else(|| home_path.join(".local").join("share"));
             discovery_paths.push(
                 data_dir
                     .join("activitywatch")
@@ -508,6 +508,54 @@ mod tests {
         assert!(result.is_ok(), "create_log_dir panicked");
         assert!(result.unwrap().is_err());
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// The XDG spec says a relative (or empty) `XDG_*` value must be ignored.
+    /// Used as given, it resolves against whatever directory we started in.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn relative_xdg_dirs_are_ignored() {
+        const RUNTIME: &str = "AW_TAURI_TEST_EXPECTED_RUNTIME_ROOT";
+        const DATA: &str = "AW_TAURI_TEST_EXPECTED_DATA_ROOT";
+        if let (Some(runtime), Some(data)) = (std::env::var_os(RUNTIME), std::env::var_os(DATA)) {
+            let runtime = PathBuf::from(runtime).join(appname()).join("aw-tauri");
+            assert_eq!(get_runtime_dir(), runtime);
+            let modules = PathBuf::from(data).join("activitywatch/aw-tauri/modules");
+            let paths = get_discovery_paths();
+            assert!(paths.contains(&modules), "{modules:?} not in {paths:?}");
+            return;
+        }
+
+        // Set the variables in a child so parallel tests keep their own paths.
+        let root = scratch_dir("relative-xdg");
+        let (home, cwd, absolute) = (root.join("home"), root.join("cwd"), root.join("xdg"));
+        for dir in [&home, &cwd, &absolute] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let (cache, share) = (home.join(".cache"), home.join(".local/share"));
+        for (value, runtime, data) in [
+            (Path::new(""), &cache, &share),
+            (Path::new("relative/dir"), &cache, &share),
+            (absolute.as_path(), &absolute, &absolute),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dirs::tests::relative_xdg_dirs_are_ignored",
+                    "--nocapture",
+                ])
+                .current_dir(&cwd)
+                .env("HOME", &home)
+                .env_remove("XDG_CACHE_HOME")
+                .env("XDG_RUNTIME_DIR", value)
+                .env("XDG_DATA_HOME", value)
+                .env(RUNTIME, runtime)
+                .env(DATA, data)
+                .status()
+                .unwrap();
+            assert!(status.success(), "wrong dirs for XDG value {value:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Fresh, empty scratch dir for building fake install trees.
