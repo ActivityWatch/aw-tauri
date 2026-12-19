@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod toast_identity;
 mod updater_ui;
 mod webkit_env;
 
@@ -1510,6 +1511,11 @@ pub fn run() {
         eprintln!("Failed to initialize logging: {}", e);
     }
     webkit_env::log_applied();
+
+    // Portable builds have no shortcut to give toasts a name; without one Windows drops
+    // them silently. Daemon and mini mode start aw-notify too, and return before the
+    // Tauri setup below, so register here rather than in `.setup()`.
+    toast_identity::ensure_registered();
 
     if cli_args.daemon {
         DAEMON_MODE.set(true).expect("DAEMON_MODE already set");
