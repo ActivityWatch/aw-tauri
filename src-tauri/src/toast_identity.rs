@@ -48,11 +48,20 @@ pub fn ensure_registered() {}
 mod tests {
     use super::*;
 
+    /// The installer shortcut's AppUserModelID is the `identifier` in
+    /// tauri.conf.json, so the portable registration must use the same value.
     #[test]
-    fn registry_path_matches_the_identity_used_by_the_installer() {
+    fn identity_matches_tauri_conf_identifier() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"].as_str(), Some(APP_USER_MODEL_ID));
+    }
+
+    #[test]
+    fn registry_path_is_under_the_identity() {
         assert_eq!(
             registry_path(),
-            r"Software\Classes\AppUserModelId\net.activitywatch.tauri"
+            format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}")
         );
     }
 }
