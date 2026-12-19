@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod toast_identity;
 mod updater_ui;
 mod webkit_env;
 
@@ -1576,6 +1577,9 @@ pub fn run() {
                 let user_config = get_config();
                 // Bring the OS login item in line with `[autostart] enabled`.
                 autostart::sync_from_config(app.handle());
+                // Portable builds have no shortcut to give toasts a name; without one
+                // Windows drops them silently.
+                toast_identity::ensure_registered();
 
                 let (dashboard_url, server_state, aw_config, _) =
                     match prepare_aw_server(user_config, cli_args) {
