@@ -59,9 +59,11 @@ mod tests {
 
     #[test]
     fn registry_path_is_under_the_identity() {
+        // Literal key, confirmed by hand on a portable install; deliberately not
+        // rebuilt from the constants.
         assert_eq!(
             registry_path(),
-            format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}")
+            r"Software\Classes\AppUserModelId\net.activitywatch.tauri"
         );
     }
 }
