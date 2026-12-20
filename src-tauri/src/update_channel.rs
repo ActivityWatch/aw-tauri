@@ -38,10 +38,10 @@ impl<'de> Deserialize<'de> for UpdateChannel {
     where
         D: serde::Deserializer<'de>,
     {
-        let channel = String::deserialize(deserializer)?;
+        let channel = toml::Value::deserialize(deserializer)?;
         Ok(match channel.as_str() {
-            "stable" => Self::Stable,
-            "beta" => Self::Beta,
+            Some("stable") => Self::Stable,
+            Some("beta") => Self::Beta,
             _ => {
                 log::warn!("Unknown update channel {channel:?}; using stable");
                 Self::Stable

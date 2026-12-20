@@ -939,7 +939,15 @@ mod config_default_tests {
 
     #[test]
     fn unknown_update_channel_preserves_user_config() {
-        for channel in ["Beta", "nightly", ""] {
+        for channel in [
+            r#""Beta""#,
+            r#""nightly""#,
+            r#""""#,
+            "1",
+            "true",
+            r#"["beta"]"#,
+            r#"{ value = "beta" }"#,
+        ] {
             let source = format!(
                 r#"
 port = 5666
@@ -953,7 +961,7 @@ aw-server = "--no-gui"
 [updates]
 check = false
 auto_download = false
-channel = "{channel}"
+channel = {channel}
 "#
             );
             let config = super::parse_config_bytes(source.as_bytes())
