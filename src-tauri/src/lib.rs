@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod toast_identity;
 mod update_channel;
 mod updater_ui;
 mod webkit_env;
@@ -937,6 +938,46 @@ mod config_default_tests {
     }
 
     #[test]
+    fn unknown_update_channel_preserves_user_config() {
+        for channel in ["Beta", "nightly", ""] {
+            let source = format!(
+                r#"
+port = 5666
+discovery_paths = ["custom-modules"]
+[autostart]
+enabled = false
+minimized = false
+modules = [{{ name = "aw-watcher-afk", args = "--custom" }}]
+[module_args]
+aw-server = "--no-gui"
+[updates]
+check = false
+auto_download = false
+channel = "{channel}"
+"#
+            );
+            let config = super::parse_config_bytes(source.as_bytes())
+                .expect("an unknown update channel must not reject the user's config");
+            assert_eq!(config.port, 5666);
+            assert_eq!(
+                config.discovery_paths,
+                vec![std::path::PathBuf::from("custom-modules")]
+            );
+            assert!(!config.autostart.enabled);
+            assert!(!config.autostart.minimized);
+            assert_eq!(module_names(&config.autostart), vec!["aw-watcher-afk"]);
+            assert_eq!(config.autostart.modules[0].args(), "--custom");
+            assert_eq!(config.module_args["aw-server"], "--no-gui");
+            assert!(!config.updates.check);
+            assert!(!config.updates.auto_download);
+            assert_eq!(
+                config.updates.channel,
+                super::update_channel::UpdateChannel::Stable
+            );
+        }
+    }
+
+    #[test]
     fn update_channel_defaults_to_stable_and_round_trips() {
         use super::update_channel::UpdateChannel;
         let config: UserConfig = toml::from_str("port = 5666\ndiscovery_paths = []\n")
@@ -1343,10 +1384,6 @@ fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
     opener(parsed.as_str());
 }
 
-/// Downloads and installs an update, showing a progress dialog.
-/// Logs progress in 10% increments (rather than on every chunk) to avoid
-/// flooding the log file. Does **not** restart automatically — the user must
-/// click "Restart Now" in the progress dialog after install succeeds.
 /// The updater for `channel`: the build's configured feed, or the beta feed
 /// when a standard build opts in (see `update_channel`).
 fn build_updater(
@@ -1379,6 +1416,10 @@ fn build_updater(
     builder.build()
 }
 
+/// Downloads and installs an update, showing a progress dialog.
+/// Logs progress in 10% increments (rather than on every chunk) to avoid
+/// flooding the log file. Does **not** restart automatically — the user must
+/// click "Restart Now" in the progress dialog after install succeeds.
 async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_updater::Update) {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -1579,6 +1620,11 @@ pub fn run() {
         eprintln!("Failed to initialize logging: {}", e);
     }
     webkit_env::log_applied();
+
+    // Portable builds have no shortcut to give toasts a name; without one Windows drops
+    // them silently. Daemon and mini mode start aw-notify too, and return before the
+    // Tauri setup below, so register here rather than in `.setup()`.
+    toast_identity::ensure_registered();
 
     if cli_args.daemon {
         DAEMON_MODE.set(true).expect("DAEMON_MODE already set");

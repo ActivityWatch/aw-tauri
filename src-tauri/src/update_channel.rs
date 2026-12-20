@@ -23,7 +23,7 @@ pub const STABLE_ENDPOINT: &str =
 pub const BETA_ENDPOINT: &str =
     "https://raw.githubusercontent.com/ActivityWatch/activitywatch/beta-updates/latest-beta.json";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     /// Stable releases only (the default).
@@ -31,6 +31,23 @@ pub enum UpdateChannel {
     Stable,
     /// Prereleases as well as stable releases.
     Beta,
+}
+
+impl<'de> Deserialize<'de> for UpdateChannel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let channel = String::deserialize(deserializer)?;
+        Ok(match channel.as_str() {
+            "stable" => Self::Stable,
+            "beta" => Self::Beta,
+            _ => {
+                log::warn!("Unknown update channel {channel:?}; using stable");
+                Self::Stable
+            }
+        })
+    }
 }
 
 impl UpdateChannel {
@@ -145,6 +162,7 @@ mod tests {
         }
         let t: T = toml::from_str("channel = \"beta\"").unwrap();
         assert_eq!(t.channel, UpdateChannel::Beta);
-        assert!(toml::from_str::<T>("channel = \"nightly\"").is_err());
+        let t: T = toml::from_str("channel = \"stable\"").unwrap();
+        assert_eq!(t.channel, UpdateChannel::Stable);
     }
 }
