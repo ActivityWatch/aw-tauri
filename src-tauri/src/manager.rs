@@ -80,7 +80,7 @@ enum ModuleMessage {
     },
 }
 
-/// What a module's crash leads to, decided under the lock that accepted the exit.
+/// What an exit the manager didn't ask for leads to, decided under the lock that accepted it.
 #[derive(Debug, PartialEq)]
 enum CrashPlan {
     /// The module was asked to stop; its exit is not a crash.
@@ -171,6 +171,9 @@ impl Module {
         }
     }
 }
+
+/// Automatic restarts allowed before a module is left stopped.
+const MAX_AUTO_RESTARTS: u32 = 3;
 
 /// Tray menu ID for the "Enable notifications" toggle.
 pub(crate) const NOTIFY_TOGGLE_ID: &str = "notify_toggle";
@@ -331,7 +334,10 @@ impl ManagerState {
         true
     }
 
-    /// Decides what a crash of `name` (an exit already accepted by `stopped_module`) leads to.
+    /// Decides what an exit of `name` (already accepted by `stopped_module`) leads to. The exit
+    /// status doesn't matter: a module that returns 0 on its own (aw-awatcher on X11 when no
+    /// window has focus at startup) is as dead as one that crashed. A stop request
+    /// (`pending_shutdown`: tray toggle, quit) is the only thing that makes an exit expected.
     /// Runs under the same lock as `stopped_module`, so a start or stop that lands after the
     /// exit cannot change whether this exit counts as intentional or which run it belongs to.
     /// At the restart limit the module is marked stopped here rather than in the alert thread,
@@ -343,7 +349,7 @@ impl ManagerState {
         if module.pending_shutdown {
             return CrashPlan::Intentional;
         }
-        if module.restart_count < 3 {
+        if module.restart_count < MAX_AUTO_RESTARTS {
             CrashPlan::Restart {
                 // Exponential backoff: restart_count 0 -> 2s, 1 -> 4s, 2 -> 8s.
                 delay_secs: 2u64.pow(module.restart_count + 1),
@@ -1146,16 +1152,21 @@ fn handle(
                 ModuleMessage::Stopped { name, pid, output } => {
                     let current = state_guard.stopped_module(&name, pid);
                     let name_clone = name.clone();
+                    let exited_zero = output.status.success();
+                    // Exit status only changes how loudly we log. Whether to restart depends on
+                    // whether a stop was requested (see `ManagerState::plan_after_crash`).
+                    if exited_zero {
+                        info!("Module {name} exited with status 0");
+                    } else {
+                        // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
+                        debug!("Module {name} exited with error status");
+                    }
                     if !current {
                         // A superseded process exiting is neither a crash nor a clean stop.
                     } else if state_guard.restart_after_stop_if_requested(&name) {
                         // A start landed while this process was being stopped; it is
                         // running again, so the exit is neither a crash nor a final stop.
-                    } else if output.status.success() {
-                        info!("Module {name} exited successfully");
                     } else {
-                        // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
-                        debug!("Module {name} exited with error status");
                         let plan = state_guard.plan_after_crash(&name);
                         match plan {
                             CrashPlan::Intentional => {}
@@ -1175,15 +1186,16 @@ fn handle(
                                     }
                                     let attempt = restart_count + 1;
                                     // One log line per restart attempt (max 3 total with limit case).
+                                    let how = if exited_zero { "exited" } else { "crashed" };
                                     error!(
-                                        "Module {name_clone} crashed (attempt {attempt} of 3); restarting in {secs}s"
+                                        "Module {name_clone} {how} unexpectedly (attempt {attempt} of {MAX_AUTO_RESTARTS}); restarting in {secs}s"
                                     );
                                     show_module_warning(
                                         &event_tx_for_restart,
                                         &name_clone,
                                         &format!(
                                             "Stopped unexpectedly. Restarting in {secs} seconds…\n\
-                                             Automatic retry {attempt} of 3 — you don’t need to do anything yet."
+                                             Automatic retry {attempt} of {MAX_AUTO_RESTARTS} — you don’t need to do anything yet."
                                         ),
                                         module_alert_ui::StatusKind::Warning,
                                     );
@@ -1227,11 +1239,17 @@ fn handle(
                                 });
                             }
                         }
-
+                    }
+                    debug!(
+                        "Module {name} stdout: {}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                    if exited_zero {
                         debug!(
-                            "Module {name} stdout: {}",
-                            String::from_utf8_lossy(&output.stdout)
+                            "Module {name} stderr: {}",
+                            String::from_utf8_lossy(&output.stderr)
                         );
+                    } else {
                         error!(
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
@@ -2845,15 +2863,100 @@ mod tests {
         assert_eq!(state.modules["aw-watcher"].restart_count, 2);
     }
 
-    /// Runs `script` through the generic module path and returns its Stopped output.
+    /// aw-awatcher on X11 exits 0 right after startup when no window has focus. The exit status
+    /// never reaches the restart decision, so the same plan applies to it as to a crash.
+    #[test]
+    fn unrequested_exit_is_restarted_with_capped_backoff() {
+        for (count, secs) in [(0, 2), (1, 4), (2, 8)] {
+            let mut state = state_with_module("aw-awatcher", count, Some(Instant::now()));
+            assert!(state.stopped_module("aw-awatcher", 1234));
+            assert_eq!(
+                state.plan_after_crash("aw-awatcher"),
+                CrashPlan::Restart {
+                    delay_secs: secs,
+                    restart_count: count,
+                    generation: 1,
+                }
+            );
+        }
+        let mut state = state_with_module("aw-awatcher", MAX_AUTO_RESTARTS, Some(Instant::now()));
+        state.stopped_module("aw-awatcher", 1234);
+        assert_eq!(
+            state.plan_after_crash("aw-awatcher"),
+            CrashPlan::LimitReached { generation: 1 }
+        );
+    }
+
+    #[test]
+    fn requested_stop_is_not_restarted() {
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        // stop_module sends a real SIGTERM to the tracked pid, and the fixture's 1234 may belong
+        // to an unrelated process. Track a pid-less module instead (a stop still marks it).
+        state.modules.get_mut("aw-awatcher").unwrap().pid = None;
+        state.stop_module("aw-awatcher"); // tray toggle or quit
+        assert!(state.modules["aw-awatcher"].pending_shutdown);
+        state.modules.get_mut("aw-awatcher").unwrap().pid = Some(1234);
+        assert!(state.stopped_module("aw-awatcher", 1234));
+        assert_eq!(
+            state.plan_after_crash("aw-awatcher"),
+            CrashPlan::Intentional
+        );
+    }
+
+    #[test]
+    fn stale_exit_is_not_accepted() {
+        // Rapid toggle: the replacement (pid 1234) is already tracked when the old process's
+        // exit arrives.
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        assert!(!state.stopped_module("aw-awatcher", 999));
+        assert_eq!(state.modules["aw-awatcher"].pid, Some(1234));
+    }
+
+    /// aw-notify disabled and re-enabled before the old process's exit is processed:
+    /// `set_notify_enabled(true)` clears the pid and the replacement hasn't reported Started, so
+    /// the old process's exit 0 arrives with no tracked pid. It must not be accepted.
+    #[test]
+    fn stale_exit_with_no_tracked_pid_is_not_accepted() {
+        let mut state = state_with_module("aw-notify", 0, Some(Instant::now()));
+        let module = state.modules.get_mut("aw-notify").unwrap();
+        module.pid = None;
+        module.run_state = Some(false);
+        assert!(!state.stopped_module("aw-notify", 999));
+        assert_eq!(state.modules["aw-notify"].restart_count, 0);
+    }
+
+    #[test]
+    fn unknown_module_exit_is_ignored() {
+        let mut state = state_with_module("aw-awatcher", 0, None);
+        assert_eq!(state.plan_after_crash("aw-other"), CrashPlan::Intentional);
+    }
+
+    /// The exit-0 case through the real spawn path: the pid and exit that `handle` receives from a
+    /// spawned module that exits 0 on its own are fed to the same decision `handle` makes.
     #[cfg(unix)]
-    fn run_generic_module(script: &str) -> std::process::Output {
+    #[test]
+    fn module_exiting_zero_by_itself_gets_restart_plan() {
+        let (pid, output) = run_generic_module("exit 0");
+        assert!(output.status.success());
+        let mut state = state_with_module("sh", 0, Some(Instant::now()));
+        assert!(state.started_module("sh", pid, None, 1));
+        assert!(state.stopped_module("sh", pid));
+        assert!(matches!(
+            state.plan_after_crash("sh"),
+            CrashPlan::Restart { delay_secs: 2, .. }
+        ));
+    }
+
+    /// Runs `script` through the generic module path and returns the pid and output of its
+    /// Stopped message.
+    #[cfg(unix)]
+    fn run_generic_module(script: &str) -> (u32, std::process::Output) {
         let (tx, rx) = channel();
         let args = vec!["-c".to_string(), script.to_string()];
         start_generic_module_thread("sh".into(), "/bin/sh".into(), Some(args), 5600, tx, 1);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(ModuleMessage::Stopped { output, .. }) => return output,
+                Ok(ModuleMessage::Stopped { pid, output, .. }) => return (pid, output),
                 Ok(_) => continue,
                 Err(e) => panic!("module never stopped: {e}"),
             }
@@ -2904,7 +3007,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generic_module_captures_stderr() {
-        let output = run_generic_module("echo boom >&2; exit 3");
+        let (_, output) = run_generic_module("echo boom >&2; exit 3");
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stderr, b"boom\n");
     }
@@ -2913,7 +3016,7 @@ mod tests {
     #[test]
     fn generic_module_keeps_only_output_tail() {
         // ~1 MiB on stdout, then a marker that must survive in the tail.
-        let output =
+        let (_, output) =
             run_generic_module("head -c 1048576 /dev/zero | tr '\\0' x; echo; echo tail-marker");
         assert!(output.status.success());
         assert!(output.stdout.len() <= OUTPUT_TAIL_BYTES);
