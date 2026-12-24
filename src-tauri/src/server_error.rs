@@ -261,11 +261,20 @@ mod tests {
 
     #[test]
     fn competing_listener_after_preflight_produces_port_conflict() {
-        let available = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = available.local_addr().unwrap().port();
-        drop(available);
-        assert!(crate::is_port_available(port).unwrap());
-        let _competitor = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        // Other tests in this process bind ephemeral ports too, so one can take
+        // the freed port before the competitor binds it. Retry on a fresh port.
+        let (port, _competitor) = (0..20)
+            .find_map(|_| {
+                let available = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = available.local_addr().unwrap().port();
+                drop(available);
+                if !crate::is_port_available(port).ok()? {
+                    return None;
+                }
+                let competitor = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()?;
+                Some((port, competitor))
+            })
+            .expect("no free port after preflight in 20 tries");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
