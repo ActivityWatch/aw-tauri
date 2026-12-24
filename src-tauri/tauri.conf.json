@@ -24,9 +24,6 @@
     "longDescription": "ActivityWatch records what you do on your computer (active window, AFK, browser tabs) and keeps the data on your machine.",
     "linux": {
       "deb": {
-        "depends": [
-          "libc6 (>= 2.39)"
-        ],
         "desktopTemplate": "./assets/aw-tauri.desktop"
       }
     }
