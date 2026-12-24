@@ -285,23 +285,19 @@ The repo uses [pre-commit](https://pre-commit.com/) with these hooks:
 cd src-tauri && cargo test
 ```
 
-The Linux port-conflict smoke test runs a built binary against a local test server and verifies notification delivery before exit. It requires `python3-dbus`, `python3-gi`, `dbus-run-session` and Xvfb; the script starts an isolated bus and home directory:
+The Linux port-conflict smoke test runs a built binary against a local test server, and checks that a dialog stays open until dismissed and that aw-tauri then exits with code 1. It requires `python3-dbus`, `python3-gi`, `dbus-run-session`, Xvfb and `xdotool`; the script starts an isolated bus and home directory:
 
 ```sh
 /usr/bin/python3 tests/port-conflict-linux.py /absolute/path/to/aw-tauri
 ```
 
-Add `--notification-error` to simulate a notification service failure and verify
-that a visible fallback dialog stays open until dismissed, then exits with code 1.
-This variant also requires `xdotool`.
-
 ## Troubleshooting
 
 ### Port already in use
 
-If another application owns the server port, aw-tauri shows a notification and exits. When the local `/api/0/info` endpoint identifies an ActivityWatch server, the notification suggests quitting the other instance (such as aw-qt). Otherwise, it suggests stopping the application or choosing a different `--port`. The same notification handles a server that takes the port while aw-tauri is starting.
+If another application owns the server port, aw-tauri shows a dialog that says so, and exits when you close it. When the local `/api/0/info` endpoint identifies an ActivityWatch server, the dialog suggests quitting the other instance (such as aw-qt). Otherwise, it suggests stopping the application or choosing a different `--port`. The same dialog appears if a server takes the port while aw-tauri is starting. Mini mode has no window, so it sends the same text as a notification.
 
-If this happens at login, disable one of the two ActivityWatch startup entries. aw-tauri does not change aw-qt's startup settings. Port conflicts prefer notifications for both manual and login launches. If sending the notification returns an error, a dialog shows the same recovery advice and aw-tauri exits after dismissal.
+If this happens at login, disable one of the two ActivityWatch startup entries. aw-tauri does not change aw-qt's startup settings.
 
 ### Modules not discovered
 

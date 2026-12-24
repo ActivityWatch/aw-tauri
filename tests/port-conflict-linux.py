@@ -1,230 +1,180 @@
 #!/usr/bin/env python3
-"""Check the real GUI port-conflict notification before exit on an isolated bus.
+"""Check that the real GUI explains a port conflict in a dialog before it exits.
 
-Requires python3-dbus, python3-gi, dbus-run-session and Xvfb. Build aw-tauri,
-then run with /usr/bin/python3 tests/port-conflict-linux.py /path/to/aw-tauri.
-Add --notification-error to test the dialog fallback (also requires xdotool).
+Requires python3-dbus, python3-gi, dbus-run-session, Xvfb and xdotool. Build
+aw-tauri, then run /usr/bin/python3 tests/port-conflict-linux.py /path/to/aw-tauri.
 The script starts its own dbus-run-session and Xvfb; it never uses the live
 session bus. The fake loopback server and isolated child HOME leave user data alone.
 """
 
 import json
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
 
 import dbus
+import dbus.mainloop.glib
 import dbus.service
-from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
+TITLE = "^ActivityWatch could not start$"
+KEPT_ENV = (
+    "PATH",
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LANG",
+    "LC_ALL",
+    "LD_LIBRARY_PATH",
+)
 
-def main():
-    binary = Path(sys.argv[1]).resolve(strict=True)
-    notification_error = "--notification-error" in sys.argv[2:]
-    if os.environ.get("AW_PORT_CONFLICT_ISOLATED") != "1":
-        env = dict(os.environ)
-        env["AW_PORT_CONFLICT_ISOLATED"] = "1"
-        env["AW_PORT_CONFLICT_PARENT_BUS"] = env.get("DBUS_SESSION_BUS_ADDRESS", "")
-        return subprocess.call(
-            [
-                "dbus-run-session",
-                "--",
-                "xvfb-run",
-                "-a",
-                sys.executable,
-                str(Path(__file__).resolve()),
-                str(binary),
-                *sys.argv[2:],
-            ],
-            env=env,
-        )
-    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "No isolated session bus"
-    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] != os.environ.get(
-        "AW_PORT_CONFLICT_PARENT_BUS"
-    ), "Refusing to use the parent session bus"
+
+class Notifications(dbus.service.Object):
+    """A working notification service, which the app must not use instead."""
+
+    seen = []
+
+    @dbus.service.method(
+        "org.freedesktop.Notifications", in_signature="susssasa{sv}i", out_signature="u"
+    )
+    def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
+        self.seen.append(str(body))
+        return 1
+
+
+class InfoServer(BaseHTTPRequestHandler):
+    """Answers like an ActivityWatch server, so the advice names aw-qt."""
 
     requests = []
 
-    class InfoServer(BaseHTTPRequestHandler):
-        def do_GET(self):
-            requests.append(self.path)
-            if self.path != "/api/0/info":
-                self.send_error(404)
-                return
-            body = json.dumps(
-                {"hostname": "smoke", "version": "v0.14.0", "testing": False}
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def do_GET(self):
+        self.requests.append(self.path)
+        if self.path != "/api/0/info":
+            self.send_error(404)
+            return
+        body = json.dumps(
+            {"hostname": "smoke", "version": "v0.14.0", "testing": False}
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-        def log_message(self, format, *args):
-            pass
+    def log_message(self, format, *args):
+        pass
 
-    DBusGMainLoop(set_as_default=True)
-    bus = dbus.SessionBus()
-    notification_name = dbus.service.BusName(
-        "org.freedesktop.Notifications", bus, do_not_queue=True
+
+def find_dialog(pid):
+    result = subprocess.run(
+        ["xdotool", "search", "--onlyvisible", "--pid", str(pid), "--name", TITLE],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    seen = []
-    proc = None
+    return result.stdout.split()[0] if result.returncode == 0 else None
 
-    class Notifications(dbus.service.Object):
-        @dbus.service.method(
-            "org.freedesktop.Notifications",
-            in_signature="susssasa{sv}i",
-            out_signature="u",
+
+def wait_for(check, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if (value := check()) is not None:
+            return value
+        time.sleep(0.05)
+    return None
+
+
+def run_app(binary, port, home):
+    """Start the app, dismiss its dialog, and return (dialog, exit code, logs)."""
+    env = {key: os.environ[key] for key in KEPT_ENV if key in os.environ}
+    env["HOME"] = str(home)
+    for key, subdir in (
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+    ):
+        path = home / subdir
+        path.mkdir(mode=0o700)
+        env[key] = str(path)
+    with tempfile.TemporaryFile(mode="w+") as output:
+        proc = subprocess.Popen(
+            [binary, "--port", str(port), "--profile", f"port-conflict-{os.getpid()}"],
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
-            seen.append(
-                {
-                    "summary": str(summary),
-                    "body": str(body),
-                    "before_exit": proc is not None and proc.poll() is None,
-                }
+        try:
+            dialog = wait_for(
+                lambda: find_dialog(proc.pid)
+                or (proc.poll() is not None and "")
+                or None,
+                15,
             )
-            if notification_error:
-                raise dbus.exceptions.DBusException(
-                    "Notification service unavailable",
-                    name="org.freedesktop.DBus.Error.ServiceUnknown",
+            if dialog:
+                time.sleep(1)
+                assert proc.poll() is None, "Exited before the dialog was dismissed"
+                subprocess.run(
+                    ["xdotool", "windowfocus", "--sync", dialog, "key", "Return"],
+                    check=True,
                 )
-            return 1
+                wait_for(proc.poll, 10)
+            code = proc.poll()
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        output.seek(0)
+        logs = output.read()
+    for log_file in (home / "cache").rglob("aw-tauri.log"):
+        logs += log_file.read_text()
+    return dialog, code, logs
 
-    notification = Notifications(notification_name, "/org/freedesktop/Notifications")
+
+def main():
+    binary = str(Path(sys.argv[1]).resolve(strict=True))
+    parent_bus = os.environ.get("AW_PORT_CONFLICT_PARENT_BUS")
+    if parent_bus is None:
+        env = dict(os.environ)
+        env["AW_PORT_CONFLICT_PARENT_BUS"] = env.get("DBUS_SESSION_BUS_ADDRESS", "")
+        command = ["dbus-run-session", "--", "xvfb-run", "-a", sys.executable]
+        return subprocess.call(
+            [*command, str(Path(__file__).resolve()), binary], env=env
+        )
+    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "No isolated session bus"
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] != parent_bus, (
+        "Refusing to use the parent session bus"
+    )
+
+    dbus.mainloop.glib.threads_init()
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    name = dbus.service.BusName("org.freedesktop.Notifications", dbus.SessionBus())
+    service = Notifications(name, "/org/freedesktop/Notifications")
+    threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
+
     with ThreadingHTTPServer(("127.0.0.1", 0), InfoServer) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory(prefix="aw-port-conflict-") as home:
-                env = {
-                    key: os.environ[key]
-                    for key in (
-                        "PATH",
-                        "DISPLAY",
-                        "XAUTHORITY",
-                        "DBUS_SESSION_BUS_ADDRESS",
-                        "LANG",
-                        "LC_ALL",
-                        "LD_LIBRARY_PATH",
-                    )
-                    if key in os.environ
-                }
-                env["HOME"] = home
-                for key, subdir in (
-                    ("XDG_CONFIG_HOME", "config"),
-                    ("XDG_DATA_HOME", "data"),
-                    ("XDG_CACHE_HOME", "cache"),
-                    ("XDG_RUNTIME_DIR", "runtime"),
-                ):
-                    path = Path(home) / subdir
-                    path.mkdir(mode=0o700)
-                    env[key] = str(path)
                 port = server.server_port
-                with tempfile.TemporaryFile(mode="w+") as output:
-                    proc = subprocess.Popen(
-                        [
-                            str(binary),
-                            "--port",
-                            str(port),
-                            "--profile",
-                            f"port-conflict-smoke-{os.getpid()}",
-                        ],
-                        env=env,
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    loop = GLib.MainLoop()
-                    timed_out = False
-                    dialog_seen = False
-
-                    def poll():
-                        nonlocal dialog_seen
-                        if proc.poll() is not None:
-                            loop.quit()
-                            return False
-                        if notification_error and not dialog_seen:
-                            windows = subprocess.run(
-                                [
-                                    "xdotool",
-                                    "search",
-                                    "--onlyvisible",
-                                    "--pid",
-                                    str(proc.pid),
-                                    "--name",
-                                    "^ActivityWatch could not start$",
-                                ],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            )
-                            if windows.returncode == 0:
-                                dialog_seen = True
-                                subprocess.run(
-                                    [
-                                        "xdotool",
-                                        "windowfocus",
-                                        "--sync",
-                                        windows.stdout.splitlines()[0],
-                                        "key",
-                                        "Return",
-                                    ],
-                                    check=True,
-                                )
-                        return True
-
-                    def timeout():
-                        nonlocal timed_out
-                        timed_out = True
-                        os.killpg(proc.pid, signal.SIGKILL)
-                        loop.quit()
-                        return False
-
-                    GLib.timeout_add(50, poll)
-                    GLib.timeout_add_seconds(15, timeout)
-                    try:
-                        loop.run()
-                        proc.wait(timeout=5)
-                    finally:
-                        if proc.poll() is None:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                            proc.wait()
-                    output.seek(0)
-                    logs = output.read()
-                for log_file in (Path(home) / "cache").rglob("aw-tauri.log"):
-                    logs += log_file.read_text()
-                assert not timed_out, logs
-                if notification_error:
-                    assert dialog_seen, ("No visible fallback dialog", logs)
-                    assert "Failed to show startup notification" in logs, logs
-                assert proc.returncode == 1, (proc.returncode, logs)
-                assert "/api/0/info" in requests, (requests, logs)
-                matches = [item for item in seen if "aw-qt" in item["body"]]
-                assert len(matches) == 1, (seen, logs)
-                assert matches[0]["before_exit"], (seen, logs)
-                assert str(port) in matches[0]["body"], seen
-                assert "startup entries" in matches[0]["body"], seen
-                print(json.dumps(seen, indent=2))
-                if notification_error:
-                    print(
-                        "PASS: notification failure shows a dialog; dismissal exits 1"
-                    )
-                else:
-                    print(
-                        "PASS: ActivityWatch conflict notification delivered before exit 1"
-                    )
+                dialog, code, logs = run_app(binary, port, Path(home))
         finally:
             server.shutdown()
-            thread.join(timeout=5)
-    del notification
+    assert dialog, ("No visible dialog", code, service.seen, logs)
+    assert not service.seen, ("Notified instead of only the dialog", service.seen)
+    assert code == 1, (code, logs)
+    assert "/api/0/info" in InfoServer.requests, (InfoServer.requests, logs)
+    # The dialog shows the text that is logged.
+    for text in (str(port), "aw-qt", "startup entries"):
+        assert text in logs, (text, logs)
+    print("PASS: the port conflict stays in a dialog; dismissing it exits 1")
     return 0
 
 

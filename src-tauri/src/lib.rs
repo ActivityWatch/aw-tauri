@@ -1219,36 +1219,12 @@ fn run_daemon() {
     }
 }
 
-/// Prefer notifications for port conflicts; fall back to a dialog on send errors.
+/// Show why startup failed in a dialog, and exit once it is dismissed.
+///
+/// Not a notification: somebody who just started the app must see the reason, and
+/// a notification can be missed or switched off.
 fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
     error!("{failure}");
-    if failure.is_port_conflict() {
-        // The Tauri plugin returns before sending; deliver synchronously before
-        // exiting or the process can disappear before the notification is sent.
-        let mut notification = notify_rust::Notification::new();
-        notification
-            .summary("ActivityWatch could not start")
-            .body(&failure.to_string());
-        #[cfg(target_os = "macos")]
-        if let Err(error) = notify_rust::set_application(if tauri::is_dev() {
-            "com.apple.Terminal"
-        } else {
-            &app.config().identifier
-        }) {
-            warn!("Failed to set notification sender: {error}");
-        }
-        #[cfg(windows)]
-        if !tauri::is_dev() {
-            notification.app_id(&app.config().identifier);
-        }
-        match notification.show() {
-            Ok(_) => {
-                app.exit(1);
-                return;
-            }
-            Err(error) => warn!("Failed to show startup notification: {error}"),
-        }
-    }
     let app = app.clone();
     app.clone()
         .dialog()
@@ -1641,8 +1617,8 @@ pub fn run() {
                     match prepare_aw_server(user_config, cli_args) {
                         Ok(server) => server,
                         Err(message) => {
-                            // Deliver the notification (or dismiss the error dialog)
-                            // before exiting, so startup failures remain visible.
+                            // Exit only once the dialog is dismissed. Panicking here killed
+                            // the process before the dialog ever appeared.
                             show_server_error(app.handle(), message);
                             return Ok(());
                         }
