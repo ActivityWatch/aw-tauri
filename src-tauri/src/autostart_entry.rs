@@ -49,13 +49,23 @@ pub fn expected_registered_path_with(
 /// Whether `exe` runs from inside an AppImage: the FUSE mount
 /// (`$TMPDIR/.mount_*/...`) or, with `--appimage-extract-and-run` /
 /// `APPIMAGE_EXTRACT_AND_RUN=1`, the extraction directory
-/// (`$TMPDIR/appimage_extracted_<hash>/...`). Both are temporary, so the
-/// image path in `$APPIMAGE` is what autostart must register.
+/// (`$TMPDIR/appimage_extracted_<hash>/...`). Other runners unpack elsewhere
+/// (`appimage-run` on NixOS: `~/.cache/appimage-run/<hash>/...`) but set
+/// `APPDIR` to that directory. The path of `exe` is no use after such a run, so
+/// the image path in `$APPIMAGE` is what autostart must register.
 pub fn runs_from_appimage(exe: &Path) -> bool {
     exe.components().any(|c| {
         let name = c.as_os_str().to_string_lossy();
         name.starts_with(".mount_") || name.starts_with("appimage_extracted_")
-    })
+    }) || std::env::var_os("APPDIR").is_some_and(|dir| is_inside(exe, Path::new(&dir)))
+}
+
+/// Whether `exe` lies below `dir`. An `APPDIR` inherited from another
+/// application is a directory we don't run from. `current_exe()` has its links
+/// resolved, so `dir` needs that too.
+fn is_inside(exe: &Path, dir: &Path) -> bool {
+    dir.canonicalize()
+        .is_ok_and(|dir| dir.parent().is_some() && exe.starts_with(dir))
 }
 
 /// Drops an `APPIMAGE` inherited from another application, so neither
@@ -489,7 +499,7 @@ fn windows_registered_executable(app_name: &str) -> Option<String> {
 mod tests {
     use super::{
         command_executable, desktop_exec, executable_matches_path, expected_registered_path_with,
-        plist_program_arguments, runs_from_appimage,
+        is_inside, plist_program_arguments, runs_from_appimage,
     };
     use std::path::{Path, PathBuf};
 
@@ -922,6 +932,26 @@ mod tests {
             Some(PathBuf::from("/home/u/aw.AppImage"))
         );
         assert!(!runs_from_appimage(Path::new("/usr/bin/aw-tauri")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unpacked_appimage_is_recognized_by_its_appdir() {
+        let root = std::env::temp_dir().join(format!("aw-appdir-{}", std::process::id()));
+        let unpacked = root.join("appimage-run/0123abcd");
+        std::fs::create_dir_all(unpacked.join("usr/bin")).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&unpacked, &link).unwrap();
+        let exe = unpacked.canonicalize().unwrap().join("usr/bin/aw-tauri");
+
+        assert!(is_inside(&exe, &unpacked));
+        assert!(is_inside(&exe, &link));
+        // Inherited from another application, gone, empty, or everything.
+        assert!(!is_inside(Path::new("/usr/bin/aw-tauri"), &unpacked));
+        assert!(!is_inside(&exe, &root.join("other")));
+        assert!(!is_inside(&exe, Path::new("")));
+        assert!(!is_inside(&exe, Path::new("/")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
