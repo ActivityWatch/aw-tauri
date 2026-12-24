@@ -9,7 +9,13 @@ const MAX_ROTATED_LOGS: usize = 5; // Keep last 5 rotated logs
 
 /// Rotate log file if it exceeds MAX_LOG_SIZE
 pub fn rotate_log_if_needed() -> Result<(), std::io::Error> {
-    rotate_if_larger_than(&get_log_path(), MAX_LOG_SIZE)
+    rotate_if_larger_than(&get_log_path()?, MAX_LOG_SIZE)
+}
+
+/// Log file path, or an I/O error when its directory cannot be created, so
+/// startup and tray actions can continue without a log file.
+pub fn get_log_path() -> Result<PathBuf, std::io::Error> {
+    crate::dirs::get_log_path().map_err(|()| std::io::Error::other("log directory is unavailable"))
 }
 
 fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::Error> {
@@ -79,7 +85,7 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
     let aw_trace = std::env::var("AW_TRACE").is_ok();
     let aw_debug = std::env::var("AW_DEBUG").is_ok();
 
-    let log_path = get_log_path();
+    let log_path = get_log_path()?;
     let log_dir = log_path.parent().expect("Failed to get log dir");
     std::fs::create_dir_all(log_dir)?;
 
@@ -91,6 +97,31 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
         .debug(Color::Blue)
         .trace(Color::BrightBlue);
 
+    // Base configuration
+    let base_config = fern::Dispatch::new().format(move |out, message, record| {
+        out.finish(format_args!(
+            "[{timestamp}][{level}][{target}] {message}",
+            timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            level = colors.color(record.level()),
+            target = record.target(),
+            message = message,
+        ))
+    });
+    // Configure output to file
+    let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
+
+    // Build the final dispatcher
+    // Sanitize before the timestamp/level formatter, rather than replacing that formatter.
+    with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
+        .chain(base_config.chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file)))
+        .apply()?;
+
+    log::info!("Logging initialized");
+    Ok(())
+}
+
+/// Level filters: our own code at the configured level, other crates quieter.
+fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern::Dispatch {
     // Determine log levels based on environment variables
     let logging_level = if aw_trace {
         LevelFilter::Trace
@@ -106,36 +137,29 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
         LevelFilter::Error
     };
 
-    // Base configuration
-    let base_config = fern::Dispatch::new()
-        .format(move |out, message, record| {
-            out.finish(format_args!(
-                "[{timestamp}][{level}][{target}] {message}",
-                timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                level = colors.color(record.level()),
-                target = record.target(),
-                message = message,
-            ))
-        })
+    dispatch
         .level(module_logging_level) // Default level based on environment variables
         // Set specific log levels for modules - only show our own code
         .level_for("aw_tauri", LevelFilter::Debug)
-        .level_for("aw_tauri_lib", logging_level);
-
-    // Configure output to file
-    let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
-
-    // Build the final dispatcher
-    base_config
-        .chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file))
-        .apply()?;
-
-    log::info!("Logging initialized");
-    Ok(())
-}
-
-pub fn get_log_path() -> PathBuf {
-    crate::dirs::get_log_path()
+        .level_for("aw_tauri_lib", logging_level)
+        // Rocket logs every request line, query included, at Info. The dashboard is first loaded
+        // with `?token=<api key>`, so cap Rocket at Warn without raising the normal Error level (#340).
+        .level_for("rocket", module_logging_level.min(LevelFilter::Warn))
+        // Warn/Error diagnostics can also include the full URI (e.g. unmatched routes).
+        // Omit everything from the query delimiter onwards, including any styled URI suffix.
+        .format(|out, message, record| {
+            let target = record.target();
+            if target == "rocket" || target.starts_with("rocket::") {
+                let message = message.to_string();
+                if let Some((prefix, _)) = message.split_once('?') {
+                    out.finish(format_args!("{prefix}?[query omitted]"));
+                } else {
+                    out.finish(format_args!("{message}"));
+                }
+            } else {
+                out.finish(*message);
+            }
+        })
 }
 
 /// Log file that rotates itself once it passes `max_size`.
@@ -202,6 +226,36 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn unavailable_log_path_does_not_panic() {
+        const CHILD: &str = "AW_TAURI_TEST_UNAVAILABLE_LOG_PATH";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(rotate_log_if_needed().is_err());
+            assert!(setup_logging().is_err());
+            assert!(get_log_path().is_err());
+            return;
+        }
+
+        // Isolate XDG_CACHE_HOME in a child so parallel tests keep their own paths.
+        let dir = std::env::temp_dir().join(format!("aw-tauri-log-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"file in the way").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::unavailable_log_path_does_not_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CACHE_HOME", &blocker)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "unavailable log path panicked in child");
+    }
+
+    #[test]
     fn rotating_file_rotates_once_past_max_size() {
         let dir = std::env::temp_dir().join(format!("aw-tauri-log-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -225,5 +279,166 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"after");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+    fn passes(target: &str, level: log::Level, aw_debug: bool) -> bool {
+        passes_message(target, level, aw_debug, false, "ordinary diagnostic")
+    }
+
+    fn passes_message(
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+        aw_trace: bool,
+        message: &str,
+    ) -> bool {
+        captured_message(target, level, aw_debug, aw_trace, message).is_some()
+    }
+
+    fn captured_message(
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+        aw_trace: bool,
+        message: &str,
+    ) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
+            .chain(tx)
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target(target)
+                .level(level)
+                .args(format_args!("{message}"))
+                .build(),
+        );
+        rx.try_recv().ok()
+    }
+
+    #[test]
+    fn rocket_filter_never_raises_the_default_level() {
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true), (true, true)] {
+            for target in ["rocket", "rocket::launch", "rocket::server::_"] {
+                for level in [
+                    log::Level::Error,
+                    log::Level::Warn,
+                    log::Level::Info,
+                    log::Level::Debug,
+                    log::Level::Trace,
+                ] {
+                    let expected = level == log::Level::Error
+                        || (level == log::Level::Warn && (aw_debug || aw_trace));
+                    assert_eq!(
+                        passes_message(target, level, aw_debug, aw_trace, "ordinary diagnostic"),
+                        expected,
+                        "{target} {level} debug={aw_debug} trace={aw_trace}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rocket_query_values_never_reach_the_log() {
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
+            for (target, level, message) in [
+                ("rocket::server", log::Level::Info, "GET /?token=s3cret:"),
+                (
+                    "rocket::server::_",
+                    log::Level::Error,
+                    "No matching routes for GET /missing?token=s3cret.",
+                ),
+                (
+                    "rocket::server::_",
+                    log::Level::Warn,
+                    "Dispatching salvaged request to catcher: GET /?token=s3cret.",
+                ),
+                (
+                    "rocket::request::request",
+                    log::Level::Warn,
+                    "Hyper/Rocket URI validity discord: /?token=s3cret",
+                ),
+            ] {
+                let captured = captured_message(target, level, aw_debug, aw_trace, message);
+                if level == log::Level::Info
+                    || (level == log::Level::Warn && !aw_debug && !aw_trace)
+                {
+                    assert!(captured.is_none());
+                } else {
+                    let captured = captured.expect("enabled warnings and errors remain visible");
+                    assert!(!captured.contains("s3cret"), "token leaked: {captured}");
+                    assert!(captured.contains("?[query omitted]"));
+                }
+            }
+            assert!(passes_message(
+                "rocket::server::_",
+                log::Level::Error,
+                aw_debug,
+                aw_trace,
+                "A handler panicked."
+            ));
+            assert_eq!(
+                passes_message(
+                    "rocket::server::_",
+                    log::Level::Warn,
+                    aw_debug,
+                    aw_trace,
+                    "Failed to write response."
+                ),
+                aw_debug || aw_trace
+            );
+        }
+        // The extra formatter must preserve diagnostics from other crates verbatim.
+        for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
+            let message = "Could not open config? Check permissions.";
+            let captured = captured_message(
+                "aw_tauri_lib",
+                log::Level::Error,
+                aw_debug,
+                aw_trace,
+                message,
+            )
+            .expect("application diagnostics remain visible");
+            assert_eq!(captured.trim_end_matches('\n'), message);
+        }
+    }
+
+    #[test]
+    fn query_redaction_preserves_the_downstream_log_format() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let output = fern::Dispatch::new()
+            .format(|out, message, record| {
+                out.finish(format_args!(
+                    "[{}][{}] {message}",
+                    record.level(),
+                    record.target()
+                ))
+            })
+            .chain(tx);
+        let (_, logger) = with_levels(fern::Dispatch::new(), true, false)
+            .chain(output)
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target("rocket::server::_")
+                .level(log::Level::Error)
+                .args(format_args!("No matching routes for GET /?token=s3cret."))
+                .build(),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().trim(),
+            "[ERROR][rocket::server::_] No matching routes for GET /?[query omitted]"
+        );
+    }
+
+    #[test]
+    fn debug_logging_keeps_rocket_request_lines_with_the_token_out() {
+        // Rocket logs each request line, query included, at Info; the dashboard is first
+        // loaded with `?token=<api key>`.
+        assert!(!passes("rocket::server", log::Level::Info, false));
+        assert!(!passes("rocket::server", log::Level::Info, true));
+        assert!(passes("rocket::server", log::Level::Warn, true));
+        assert!(passes("aw_tauri_lib", log::Level::Debug, true));
+        assert!(passes("aw_server::endpoints", log::Level::Info, true));
     }
 }
