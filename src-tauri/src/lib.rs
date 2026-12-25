@@ -1718,6 +1718,21 @@ fn message_text(text: &str) -> String {
     dialog_text(text)
 }
 
+/// Whether the main window may load `url`: the dashboard's own address and port, and
+/// `blob:`/`about:` documents. Not `localhost`: it can be another program (see
+/// `build_dashboard_url`). The window has no address bar, so another site in it would
+/// look like ActivityWatch.
+fn stays_in_main_window(url: &Url, dashboard: &Url) -> bool {
+    match url.scheme() {
+        "blob" | "about" => true,
+        "http" => {
+            url.host() == dashboard.host()
+                && url.port_or_known_default() == dashboard.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
 /// The Rust opener API does not apply the plugin's scope. Validate before the
 /// handoff and pass exactly the parsed URL to the OS, including normalization.
 fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
@@ -2085,6 +2100,8 @@ pub fn run() {
                 // browser via the open_external Tauri command. This approach works reliably for
                 // SPA-generated links where on_navigation (which only fires for top-level
                 // webview navigations) would miss JS-driven internal route changes.
+                // on_navigation is the backstop for what is not a click on a link: forms,
+                // redirects and scripts. It also sees pages embedded in a frame.
                 let download_destinations = Mutex::new(downloads::Destinations::default());
                 // Compare effective ports: HTTP and HTTPS both omit their default
                 // port from URL.port, but those defaults are different services.
@@ -2096,6 +2113,8 @@ pub fn run() {
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
                     .to_string();
+                let navigation_app = app.handle().clone();
+                let navigation_dashboard = dashboard_url.clone();
                 let _main_window = WebviewWindowBuilder::new(
                     app,
                     "main",
@@ -2105,6 +2124,13 @@ pub fn run() {
                 .inner_size(800.0, 600.0)
                 .zoom_hotkeys_enabled(true)
                 .visible(false)
+                .on_navigation(move |url| {
+                    let stays = stays_in_main_window(url, &navigation_dashboard);
+                    if !stays {
+                        open_external(url.to_string(), navigation_app.clone());
+                    }
+                    stays
+                })
                 .on_download(move |webview, event| {
                     match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
@@ -2161,8 +2187,14 @@ pub fn run() {
                     r#"
                     document.addEventListener('click', function(e) {
                         var el = e.target;
-                        while (el && el.tagName !== 'A') { el = el.parentElement; }
+                        while (el && !/^(a|area)$/i.test(el.tagName)) { el = el.parentElement; }
                         if (!el || !el.href) { return; }
+                        // A link inside an SVG has no parsed URL; read it through an HTML link.
+                        if (typeof el.href !== 'string') {
+                            var svgHref = el.href.baseVal;
+                            el = document.createElement('a');
+                            el.href = svgHref;
+                        }
                         // Blob exports belong to the webview's native download handler,
                         // not the OS URL opener (which cannot resolve webview blob URLs).
                         if (el.href.startsWith('blob:') && el.hasAttribute('download')) { return; }
@@ -2447,8 +2479,9 @@ mod tests {
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
         default_linux_modules, export_saved_dialog_text, load_existing_config, message_text,
         open_external_with, parse_config_bytes, rejected_launch_message, run_server,
-        server_outcome, update_prompt_body, wait_for_listening, with_installer_update_opt_out,
-        write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
+        server_outcome, stays_in_main_window, update_prompt_body, wait_for_listening,
+        with_installer_update_opt_out, write_first_run_config, AWConfig, ListenWait, ServerState,
+        Url, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2638,6 +2671,62 @@ mod tests {
             opened.push(value.to_owned());
         });
         assert_eq!(opened, ["https://example.com/a"]);
+    }
+
+    #[test]
+    fn main_window_loads_only_the_dashboard() {
+        // Every address the server can be reached at (see build_dashboard_url): the window
+        // loads that address and no other, localhost included, which can be another program.
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "192.168.1.10",
+            "::1",
+            "::",
+            "2001:db8::5",
+        ] {
+            let dashboard = build_dashboard_url(address, 5600, Some("secret"));
+            let host = dashboard.host_str().unwrap().to_string();
+            for (url, stays) in [
+                (dashboard.to_string(), true),
+                (
+                    format!("http://{host}:5600/pages/my-watcher/?start=1"),
+                    true,
+                ),
+                (format!("http://{host}:5600/#/buckets"), true),
+                (format!("blob:http://{host}:5600/7f2c"), true),
+                ("about:srcdoc".to_string(), true),
+                ("https://activitywatch.net/".to_string(), false),
+                (format!("http://{host}:9999/"), false),
+                (format!("https://{host}:5600/"), false),
+                (format!("http://{host}@evil.example:5600/"), false),
+                ("http://localhost:5600/".to_string(), false),
+                ("http://localhost.example.com:5600/".to_string(), false),
+                ("file:///etc/passwd".to_string(), false),
+            ] {
+                let parsed = Url::parse(&url).unwrap();
+                assert_eq!(
+                    stays_in_main_window(&parsed, &dashboard),
+                    stays,
+                    "{url} with the server at {address}"
+                );
+            }
+            // Another address of this computer is another program, whatever the server set.
+            for other in [
+                "127.0.0.2",
+                "10.0.0.7",
+                "[::1]",
+                "[2001:db8::6]",
+                "127.0.0.1",
+            ] {
+                let url = Url::parse(&format!("http://{other}:5600/")).unwrap();
+                assert_eq!(
+                    stays_in_main_window(&url, &dashboard),
+                    host == other,
+                    "{url} with the server at {address}"
+                );
+            }
+        }
     }
 
     #[test]
