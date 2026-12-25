@@ -1580,8 +1580,7 @@ pub fn run() {
                 //TODO: Some of this setup could run concurrently. Could slash a few 100ms in startup?
                 init_app_handle(app.handle().clone());
                 let user_config = get_config();
-                // Bring the OS login item in line with `[autostart] enabled`.
-                autostart::sync_from_config(app.handle());
+                autostart::begin_first_run();
 
                 let (dashboard_url, server_state, aw_config, _) =
                     match prepare_aw_server(user_config, cli_args) {
@@ -1598,6 +1597,9 @@ pub fn run() {
                             return Ok(());
                         }
                     };
+                // Bring the OS login item in line with `[autostart] enabled`. Only now: an
+                // app that cannot start (aw-qt holds the port) must not start at login.
+                autostart::sync_from_config(app.handle());
                 // Keep a handle to the server worker for startup and tray settings.
                 // A missing key / invalid JSON / any error → false so
                 // aw-notify never autostarts unless the user explicitly enables it.
