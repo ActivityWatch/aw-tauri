@@ -483,6 +483,7 @@ dependencies = [
  "open",
  "png 0.17.16",
  "quick-xml",
+ "rocket",
  "rust-embed",
  "rust-embed-impl",
  "rust-embed-utils",
@@ -769,7 +770,7 @@ checksum = "82f4b26e751e711a5302649417f2da046dce6391b2ea30a4820f37462314f0b9"
 dependencies = [
  "semver",
  "serde",
- "toml 1.1.5+spec-1.1.0",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]

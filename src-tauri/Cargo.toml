@@ -47,6 +47,9 @@ fern = { version = "0.7.1", features = ["colored"] }
 chrono = "0.4.39"
 aw-server = { git = "https://github.com/ActivityWatch/aw-server-rust.git", branch = "master" }
 aw-datastore = { git = "https://github.com/ActivityWatch/aw-server-rust.git", branch = "master" }
+# Same version aw-server pulls in. Used only to attach an on-liftoff fairing,
+# which is the first point at which the listener is known to be bound.
+rocket = "0.5"
 # The bundled aw-server-rust is built against rust-embed 8.13 (its own
 # Cargo.lock pins 8.13.0 and its EmbeddedAssets::get call site still compiles
 # there), so the exact =8.7.2 pin that used to be required is lifted. Keep the

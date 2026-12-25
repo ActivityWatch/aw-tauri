@@ -259,14 +259,19 @@ pub fn sync_from_config(app: &AppHandle) {
             manager.disable()
         };
         if let Err(e) = result {
+            // The call itself failed: keep the marker so the next start retries.
             warn!("Failed to set autostart to {config_enabled} on first run: {e}");
             clear_cached();
             return;
         }
+        // The OS call succeeded, so the first run is done. Clear the marker before
+        // looking at the read-back: verification can lag or be unavailable (macOS
+        // AppleScript) and the marker must not outlive the registration attempt, or
+        // a later change made outside the app would be undone on every launch.
+        finish_first_run(&get_config_path());
         // Don't trust the call's Ok(()): it can silently do nothing.
         match is_registered(app) {
             Ok(actual) if actual == config_enabled => {
-                finish_first_run(&get_config_path());
                 info!("Registered for autostart: {config_enabled}")
             }
             Ok(actual) => warn!("Autostart is still {actual} after requesting {config_enabled}"),
