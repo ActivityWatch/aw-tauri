@@ -1308,19 +1308,28 @@ async fn run_server(
     rocket.launch().await.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Result of waiting for the server to bind its listener.
+#[derive(Debug, PartialEq, Eq)]
+enum ListenWait {
+    Listening,
+    Failed,
+    TimedOut,
+}
+
 /// Whether the server got as far as listening on its port.
-fn wait_for_listening(bound: &mpsc::Receiver<()>) -> bool {
-    match bound.recv_timeout(Duration::from_secs(30)) {
-        Ok(()) => true,
-        // Not listening, so not a start that worked: leave the login item alone
-        // and keep the first-run marker for the next start.
+fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWait {
+    match bound.recv_timeout(timeout) {
+        Ok(()) => ListenWait::Listening,
+        // Bind failed: leave the login item alone and keep the first-run marker.
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             error!("Server exited before it started listening");
-            false
+            ListenWait::Failed
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            error!("Server did not start listening within 30 s");
-            false
+            warn!(
+                "Server did not start listening within {timeout:?}; refreshing an existing login entry, first-run registration waits for the next start"
+            );
+            ListenWait::TimedOut
         }
     }
 }
@@ -1662,12 +1671,18 @@ pub fn run() {
                 let server_port = aw_config.port;
                 // Register for login only once the server is listening. `prepare_aw_server`
                 // only checked that the port was free, and it can spend minutes importing,
-                // so aw-qt can take the port in between (see `run_server`).
+                // so aw-qt can take the port in between (see `run_server`). A slow bind
+                // past 30 s still repairs an existing login path (moved AppImage) before
+                // the tray is built; first-run registration waits for the next start so
+                // a late sync cannot override a tray toggle against the startup config
+                // snapshot.
                 let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
-                if wait_for_listening(&bound_rx) {
-                    autostart::sync_from_config(app.handle());
+                match wait_for_listening(&bound_rx, Duration::from_secs(30)) {
+                    ListenWait::Listening => autostart::sync_from_config(app.handle()),
+                    ListenWait::Failed => {}
+                    ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
                 }
                 // Create main window programmatically to attach initialization script.
                 // The script intercepts clicks on external links and opens them in the system
@@ -2022,10 +2037,11 @@ mod tests {
         already_running_message, build_dashboard_url, default_linux_modules,
         export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
         rejected_launch_message, run_server, update_prompt_body, wait_for_listening, AWConfig,
-        ServerState, UserConfig,
+        ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn open_external_only_hands_web_links_to_the_os() {
@@ -2104,7 +2120,7 @@ mod tests {
         }
     }
 
-    fn test_server_state(name: &str) -> ServerState {
+    fn test_server_state(name: &str) -> (ServerState, std::path::PathBuf) {
         let db = std::env::temp_dir().join(format!(
             "aw-tauri-{name}-{}-{}.db",
             std::process::id(),
@@ -2113,17 +2129,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        ServerState::new(
+        let state = ServerState::new(
             aw_datastore::Datastore::new(db.to_str().unwrap().to_string(), false),
             aw_server::endpoints::AssetResolver::new(None),
             "test-device".to_string(),
-        )
+        );
+        (state, db)
+    }
+
+    fn remove_temp_db(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}-wal", path = path.display()));
+        let _ = std::fs::remove_file(format!("{path}-shm", path = path.display()));
     }
 
     /// A start that cannot listen must not look like one that worked. This is the
     /// aw-qt case: `prepare_aw_server` saw the port free, aw-qt took it during the
     /// import, and Rocket's bind fails. Registration for login hangs off this
-    /// signal, so it must be false here.
+    /// signal, so it must be Failed here.
     #[test]
     fn a_server_that_cannot_bind_the_port_does_not_count_as_listening() {
         let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2132,10 +2155,11 @@ mod tests {
         aw_config.port = port;
 
         let (tx, rx) = mpsc::channel();
-        let handle =
-            tauri::async_runtime::spawn(run_server(test_server_state("bound-fail"), aw_config, tx));
-        assert!(
-            !wait_for_listening(&rx),
+        let (state, db) = test_server_state("bound-fail");
+        let handle = tauri::async_runtime::spawn(run_server(state, aw_config, tx));
+        assert_eq!(
+            wait_for_listening(&rx, Duration::from_secs(30)),
+            ListenWait::Failed,
             "a port already in use must not report a listening server"
         );
         let outcome = tauri::async_runtime::block_on(handle).expect("server task must not panic");
@@ -2144,26 +2168,47 @@ mod tests {
             "the bind failure must be reported: {outcome:?}"
         );
         drop(occupied);
+        remove_temp_db(&db);
     }
 
     /// The other half of the same signal: a server that does bind reports it, so
-    /// the caller can go on to register. The task is left running; the test
-    /// process exits with it.
+    /// the caller can go on to register. Retries if another test grabs the
+    /// ephemeral port between `drop` and Rocket's bind. Aborts the task and
+    /// removes the temp DB so the test is hermetic.
     #[test]
     fn a_server_that_binds_reports_listening() {
-        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let mut aw_config = AWConfig::default();
-        aw_config.port = port;
+        for attempt in 0..8 {
+            let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            let mut aw_config = AWConfig::default();
+            aw_config.port = port;
 
-        let (tx, rx) = mpsc::channel();
-        let _handle =
-            tauri::async_runtime::spawn(run_server(test_server_state("bound-ok"), aw_config, tx));
-        assert!(
-            wait_for_listening(&rx),
-            "a server that binds the port must report listening"
+            let (tx, rx) = mpsc::channel();
+            let (state, db) = test_server_state("bound-ok");
+            let handle = tauri::async_runtime::spawn(run_server(state, aw_config, tx));
+            let outcome = wait_for_listening(&rx, Duration::from_secs(30));
+            handle.abort();
+            let _ = tauri::async_runtime::block_on(handle);
+            remove_temp_db(&db);
+            match outcome {
+                ListenWait::Listening => return,
+                ListenWait::Failed if attempt < 7 => continue,
+                other => panic!(
+                    "a server that binds the port must report listening (attempt {attempt}: {other:?})"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_listening_times_out_when_the_server_has_not_bound() {
+        let (_tx, rx) = mpsc::channel();
+        assert_eq!(
+            wait_for_listening(&rx, Duration::from_millis(20)),
+            ListenWait::TimedOut
         );
+        assert_ne!(ListenWait::TimedOut, ListenWait::Failed);
     }
 
     #[test]

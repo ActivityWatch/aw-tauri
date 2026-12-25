@@ -136,8 +136,40 @@ fn first_run_marker(config_path: &Path) -> std::path::PathBuf {
     config_path.with_extension("autostart-pending")
 }
 
+/// Written into the pending marker after a verified OS mismatch so the next
+/// launch retries once and then gives up.
+const FIRST_RUN_MISMATCH_RETRY: &str = "mismatch";
+
 fn first_run_pending(first_run: bool, config_path: &Path) -> bool {
     first_run || first_run_marker(config_path).exists()
+}
+
+fn first_run_mismatch_retried(config_path: &Path) -> bool {
+    fs::read_to_string(first_run_marker(config_path))
+        .map(|s| s.trim() == FIRST_RUN_MISMATCH_RETRY)
+        .unwrap_or(false)
+}
+
+/// Whether to clear the first-run marker after an OS registration attempt.
+///
+/// `os_ok` is the plugin call returning `Ok`. `read_back_matches` is
+/// `Some(true)` when the OS confirms the requested state, `Some(false)` when
+/// it still disagrees (a silent no-op), and `None` when the OS could not be
+/// read (the macOS AppleScript path). An unreadable OS is treated as done so
+/// the marker cannot re-register a login item the user then removes. A
+/// verified mismatch is retried once.
+fn should_finish_first_run(
+    os_ok: bool,
+    read_back_matches: Option<bool>,
+    mismatch_already_retried: bool,
+) -> bool {
+    if !os_ok {
+        return false;
+    }
+    match read_back_matches {
+        Some(true) | None => true,
+        Some(false) => mismatch_already_retried,
+    }
 }
 
 fn finish_first_run(config_path: &Path) {
@@ -264,21 +296,31 @@ pub fn sync_from_config(app: &AppHandle) {
             clear_cached();
             return;
         }
-        // The OS call succeeded, so the first run is done. Clear the marker before
-        // looking at the read-back: verification can lag or be unavailable (macOS
-        // AppleScript) and the marker must not outlive the registration attempt, or
-        // a later change made outside the app would be undone on every launch.
-        finish_first_run(&get_config_path());
-        // Don't trust the call's Ok(()): it can silently do nothing.
-        match is_registered(app) {
+        // Don't trust Ok(()): the plugin can silently do nothing. A verified
+        // mismatch is retried once. An unreadable OS (macOS AppleScript) is
+        // treated as done so the marker cannot re-register a login item the
+        // user then removes.
+        let read_back_matches = match is_registered(app) {
             Ok(actual) if actual == config_enabled => {
-                info!("Registered for autostart: {config_enabled}")
+                info!("Registered for autostart: {config_enabled}");
+                Some(true)
             }
-            Ok(actual) => warn!("Autostart is still {actual} after requesting {config_enabled}"),
+            Ok(actual) => {
+                warn!("Autostart is still {actual} after requesting {config_enabled}");
+                Some(false)
+            }
             Err(e) => {
                 warn!("{e}");
                 clear_cached();
+                None
             }
+        };
+        let path = get_config_path();
+        if should_finish_first_run(true, read_back_matches, first_run_mismatch_retried(&path)) {
+            finish_first_run(&path);
+        } else if let Err(e) = fs::write(first_run_marker(&path), FIRST_RUN_MISMATCH_RETRY) {
+            warn!("Failed to record first-run mismatch retry: {e}");
+            finish_first_run(&path);
         }
     } else {
         // OS wins: persist its state so config stays honest.
@@ -290,6 +332,21 @@ pub fn sync_from_config(app: &AppHandle) {
         if let Err(e) = persist_enabled(current) {
             warn!("Failed to persist OS autostart state to config: {e}");
         }
+    }
+}
+
+/// Repair an already-registered login entry without creating one.
+///
+/// A slow bind must not skip path refresh for a moved AppImage, but first-run
+/// registration and legacy migration still wait for a start that listened.
+/// Those retry on the next launch (pending marker / leftover legacy file).
+pub fn refresh_if_registered(app: &AppHandle) {
+    match is_registered(app) {
+        Ok(true) => {
+            refresh_registered_path(app);
+        }
+        Ok(false) => {}
+        Err(e) => warn!("Skipping autostart path refresh: {e}"),
     }
 }
 
@@ -807,9 +864,9 @@ fn is_dotted_autostart_enabled(trimmed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_first_run_defaults, finish_first_run, first_run_marker, first_run_pending,
-        is_entry_hidden, migrate_legacy_file_if_owned, patch_autostart_enabled, persist_enabled_at,
-        read_and_patch,
+        apply_first_run_defaults, finish_first_run, first_run_marker, first_run_mismatch_retried,
+        first_run_pending, is_entry_hidden, migrate_legacy_file_if_owned, patch_autostart_enabled,
+        persist_enabled_at, read_and_patch, should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
     };
     use std::fs;
 
@@ -1076,6 +1133,41 @@ auto_download = false
         finish_first_run(&config);
         assert!(!first_run_pending(false, &config));
         finish_first_run(&config); // nothing left to remove
+        fs::remove_file(&config).unwrap();
+    }
+
+    #[test]
+    fn first_run_marker_survives_os_errors_and_one_verified_mismatch() {
+        assert!(!should_finish_first_run(false, None, false));
+        assert!(!should_finish_first_run(false, Some(false), true));
+        assert!(should_finish_first_run(true, Some(true), false));
+        assert!(should_finish_first_run(true, None, false));
+        assert!(!should_finish_first_run(true, Some(false), false));
+        assert!(should_finish_first_run(true, Some(false), true));
+    }
+
+    #[test]
+    fn first_run_verified_mismatch_is_retried_once() {
+        let config = write_temp_entry("first-run-mismatch.toml", "");
+        fs::write(first_run_marker(&config), "").unwrap();
+        assert!(!first_run_mismatch_retried(&config));
+        assert!(!should_finish_first_run(
+            true,
+            Some(false),
+            first_run_mismatch_retried(&config)
+        ));
+
+        fs::write(first_run_marker(&config), FIRST_RUN_MISMATCH_RETRY).unwrap();
+        assert!(first_run_pending(false, &config));
+        assert!(first_run_mismatch_retried(&config));
+        assert!(should_finish_first_run(
+            true,
+            Some(false),
+            first_run_mismatch_retried(&config)
+        ));
+
+        finish_first_run(&config);
+        assert!(!first_run_pending(false, &config));
         fs::remove_file(&config).unwrap();
     }
 
