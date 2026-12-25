@@ -1660,11 +1660,9 @@ pub fn run() {
                 // manager uses the CLI-computed port (--port / --testing) rather
                 // than the raw config-file default from get_config().port.
                 let server_port = aw_config.port;
-                // Bind the server before registering for login. `prepare_aw_server` only
-                // checked that the port was free, and it can spend minutes importing, so
-                // aw-qt can take the port in between. Rocket's `ignite` binds the listener;
-                // registering only after it succeeded keeps a start that cannot listen from
-                // adding a login entry (the failure this PR exists for).
+                // Register for login only once the server is listening. `prepare_aw_server`
+                // only checked that the port was free, and it can spend minutes importing,
+                // so aw-qt can take the port in between (see `run_server`).
                 let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
