@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod toast_identity;
 mod updater_ui;
 mod webkit_env;
 
@@ -1511,6 +1512,11 @@ pub fn run() {
     }
     webkit_env::log_applied();
 
+    // Portable builds have no shortcut to give toasts a name; without one Windows drops
+    // them silently. Daemon and mini mode start aw-notify too, and return before the
+    // Tauri setup below, so register here rather than in `.setup()`.
+    toast_identity::ensure_registered();
+
     if cli_args.daemon {
         DAEMON_MODE.set(true).expect("DAEMON_MODE already set");
         run_daemon();
@@ -2132,12 +2138,32 @@ mod tests {
                 .as_nanos()
         ));
         let datastore = aw_datastore::Datastore::new(path.to_str().unwrap().to_string(), false);
+        // Settings writes commit before they are acknowledged
+        // (ActivityWatch/aw-server-rust#828), so the pending write here is an event:
+        // inserts stay in the open batch for up to the 15 s commit interval.
+        let bucket: aw_models::Bucket = serde_json::from_value(serde_json::json!({
+            "id": "aw-tauri-restart-test",
+            "type": "test",
+            "client": "aw-tauri-test",
+            "hostname": "test",
+        }))
+        .unwrap();
+        datastore.create_bucket(&bucket).unwrap();
+        let event = aw_models::Event::new(
+            chrono::Utc::now(),
+            chrono::Duration::seconds(1),
+            serde_json::Map::new(),
+        );
         datastore
-            .set_key_value("pending", "survives restart")
+            .insert_events("aw-tauri-restart-test", &[event])
             .unwrap();
+        let count = |ds: &aw_datastore::Datastore| {
+            ds.get_event_count("aw-tauri-restart-test", None, None)
+                .unwrap()
+        };
         let reader =
             aw_datastore::Datastore::open_reader(path.to_str().unwrap().to_string()).unwrap();
-        assert!(reader.get_key_value("pending").is_err());
+        assert_eq!(count(&reader), 0, "the insert must still be uncommitted");
         let caller = std::thread::current().id();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -2149,7 +2175,7 @@ mod tests {
             move || {
                 // Model a manager worker waiting for the UI thread to create an alert.
                 assert_ne!(std::thread::current().id(), caller);
-                assert!(writer.get_key_value("pending").is_ok());
+                assert_eq!(count(&writer), 1);
                 stop_tx.send(()).unwrap();
                 resume_rx
                     .recv_timeout(std::time::Duration::from_secs(2))
@@ -2157,7 +2183,7 @@ mod tests {
             },
             move || {
                 assert_ne!(std::thread::current().id(), caller);
-                assert_eq!(reader.get_key_value("pending").unwrap(), "survives restart");
+                assert_eq!(count(&reader), 1, "restart must flush the pending insert");
                 reader.close();
                 restart_tx.send(()).unwrap();
             },
