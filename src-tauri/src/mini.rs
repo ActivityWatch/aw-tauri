@@ -70,6 +70,7 @@ pub fn run() {
             }
         };
     let server_port = aw_config.port;
+    let api_key = aw_config.auth.api_key.clone().filter(|key| !key.is_empty());
     let notify_datastore = server_state.datastore.clone();
     let notify_opt_in = crate::read_notify_enabled(&notify_datastore);
     manager::set_supporter(crate::read_supporter(&notify_datastore));
@@ -158,7 +159,19 @@ pub fn run() {
             Event::UserEvent(MiniEvent::Menu(event)) => {
                 let id = event.id.0;
                 match id.as_str() {
-                    "open" => open_dashboard(dashboard_url.as_str()),
+                    "open" => {
+                        // Minting the code is a request to our own server; keep it off the
+                        // event loop so a slow answer cannot freeze the tray.
+                        let fallback_url = dashboard_url.to_string();
+                        let api_key = api_key.clone();
+                        thread::spawn(move || {
+                            open_dashboard(&dashboard_target(
+                                server_port,
+                                api_key.as_deref(),
+                                fallback_url,
+                            ))
+                        });
+                    }
                     "quit" => {
                         if let Ok(mut state) = manager_state.lock() {
                             state.stop_modules();
@@ -367,6 +380,56 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
     format!("Running aw-tauri mini mode at {}", shown.as_str())
 }
 
+/// What the browser is sent to. With an API key set, `?token=<key>` would sit in the
+/// browser's argv (readable by other processes) and its history for good, so ask the
+/// server for a single-use code and open `#code=<code>` instead. The server can be an
+/// older one without the endpoint, or briefly busy: then fall back to the token URL
+/// rather than leave "Open dashboard" dead.
+fn dashboard_target(port: u16, api_key: Option<&str>, fallback_url: String) -> String {
+    let Some(api_key) = api_key else {
+        return fallback_url;
+    };
+    match mint_one_time_code(port, api_key) {
+        Some(code) => code_dashboard_url(port, &code),
+        None => {
+            warn!("Could not get a one-time code from the server; opening the dashboard with the API key in the address");
+            fallback_url
+        }
+    }
+}
+
+fn code_dashboard_url(port: u16, code: &str) -> String {
+    format!("http://localhost:{port}/#code={code}")
+}
+
+fn mint_one_time_code(port: u16, api_key: &str) -> Option<String> {
+    // Only talk to our own loopback listener; never follow redirects or use proxies.
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/0/auth/code"))
+        .bearer_auth(api_key)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    parse_minted_code(&response.text().ok()?)
+}
+
+/// The code is opaque, but it goes into a URL fragment unescaped: accept only a plain
+/// token so a misbehaving server cannot smuggle extra fragment or path characters.
+fn parse_minted_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = value["code"].as_str()?;
+    (!code.is_empty() && code.len() <= 128 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| code.to_string())
+}
+
 fn open_dashboard(url: &str) {
     if let Err(e) = crate::host_env::open_detached(url) {
         warn!("Failed to open dashboard: {e}");
@@ -392,6 +455,86 @@ fn show_notification(title: &str, message: &str) {
         .show()
     {
         warn!("Failed to show notification: {e}");
+    }
+}
+
+#[cfg(test)]
+mod one_time_code_tests {
+    use super::{code_dashboard_url, dashboard_target, parse_minted_code};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// One-shot loopback server: answers a single request with `response`, and sends
+    /// the raw request text back through the channel.
+    fn serve_once(response: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).ok();
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn the_code_goes_in_the_fragment() {
+        assert_eq!(
+            code_dashboard_url(5600, "abc123"),
+            "http://localhost:5600/#code=abc123"
+        );
+    }
+
+    #[test]
+    fn only_a_plain_token_is_accepted_as_a_code() {
+        assert_eq!(
+            parse_minted_code(r#"{"code":"abc123","expires_in_secs":30}"#).as_deref(),
+            Some("abc123")
+        );
+        for bad in [
+            r#"{"code":"a#b"}"#,
+            r#"{"code":"a/b"}"#,
+            r#"{"code":""}"#,
+            r#"{"nope":1}"#,
+            "not json",
+        ] {
+            assert_eq!(parse_minted_code(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_minted_code_replaces_the_key_in_the_address() {
+        let (port, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 38\r\n\r\n{\"code\":\"abc123\",\"expires_in_secs\":30}",
+        );
+        let url = dashboard_target(port, Some("s3cret"), "http://x/?token=s3cret".to_string());
+        assert_eq!(url, format!("http://localhost:{port}/#code=abc123"));
+        let request = request.recv().unwrap();
+        assert!(request.starts_with("POST /api/0/auth/code "), "{request}");
+        assert!(
+            request.contains("authorization: Bearer s3cret"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_server_without_the_endpoint_falls_back_to_the_token_url() {
+        let (port, _) =
+            serve_once("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let fallback = "http://localhost:5600/?token=s3cret".to_string();
+        assert_eq!(
+            dashboard_target(port, Some("s3cret"), fallback.clone()),
+            fallback
+        );
+    }
+
+    #[test]
+    fn without_a_key_the_plain_url_is_used() {
+        let plain = "http://localhost:5600/".to_string();
+        assert_eq!(dashboard_target(1, None, plain.clone()), plain);
     }
 }
 
