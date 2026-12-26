@@ -422,6 +422,15 @@ fn legacy_import_mode(
     }
 }
 
+/// Whether opening the database may finish an import that was interrupted, by
+/// a crash, a shutdown or an impatient user. The datastore knows from a marker
+/// in the database whether there is one (ActivityWatch/aw-server-rust#964);
+/// without that marker it leaves an existing database alone. Same rule as
+/// [`legacy_import_mode`]: only the default profile, never in testing mode.
+fn may_finish_legacy_import(profile: &str, testing: bool) -> bool {
+    profile::is_default(profile) && !testing
+}
+
 /// Run python aw-server's database import if [`legacy_import_mode`] says so.
 /// Must run after `aw_server::dirs::db_path` (which does the v0.14.0
 /// migration) and before anything else opens `db_path`: the unforced import
@@ -452,7 +461,7 @@ pub(crate) fn legacy_import_if_needed(db_path: &str, profile: &str, testing: boo
         aw_datastore::LegacyImportOptions {
             enabled: true,
             force,
-            db_path_override: None,
+            ..Default::default()
         },
     );
     // The import runs in the worker before it serves requests; wait for it.
@@ -1287,7 +1296,10 @@ fn run_daemon() {
         }
     };
     legacy_import_if_needed(&db_path, &cli_args.profile, testing);
-    let datastore = aw_datastore::Datastore::new(db_path, false);
+    let datastore = aw_datastore::Datastore::new(
+        db_path,
+        may_finish_legacy_import(&cli_args.profile, testing),
+    );
     let daemon_notify_enabled = read_notify_enabled(&datastore);
     // The tray leaves out its support item once the user says they already support us.
     manager::set_supporter(read_supporter(&datastore));
@@ -1373,8 +1385,6 @@ pub(crate) fn prepare_aw_server(
     cli_args: &CliArgs,
 ) -> Result<(Url, ServerState, AWConfig, String), String> {
     let testing = cli_args.testing;
-    let legacy_import = false;
-
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
 
     // Port priority: CLI flag > testing default (5666) > config file
@@ -1413,7 +1423,10 @@ pub(crate) fn prepare_aw_server(
     };
 
     let server_state = ServerState::new(
-        aw_datastore::Datastore::new(db_path.clone(), legacy_import),
+        aw_datastore::Datastore::new(
+            db_path.clone(),
+            may_finish_legacy_import(&cli_args.profile, testing),
+        ),
         aw_server::endpoints::AssetResolver::new(asset_path_opt),
         device_id,
     );
@@ -2845,7 +2858,7 @@ mod tests {
 
 #[cfg(test)]
 mod legacy_import_tests {
-    use super::{legacy_import_if_needed, legacy_import_mode};
+    use super::{legacy_import_if_needed, legacy_import_mode, may_finish_legacy_import};
 
     #[test]
     fn legacy_import_mode_rules() {
@@ -2873,6 +2886,14 @@ mod legacy_import_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn only_the_default_profile_finishes_an_interrupted_import() {
+        assert!(may_finish_legacy_import("default", false));
+        assert!(!may_finish_legacy_import("default", true));
+        assert!(!may_finish_legacy_import("testing", false));
+        assert!(!may_finish_legacy_import("research", false));
     }
 
     #[test]
