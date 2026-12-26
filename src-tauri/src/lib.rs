@@ -275,9 +275,10 @@ fn init_tray_id(id: TrayIconId) {
     TRAY_ID
         .set(TrayIdWrapper(id))
         .expect("failed to set TRAY_ID");
-    let (lock, _cvar) = &*TRAY_CONDVAR;
+    let (lock, cvar) = &*TRAY_CONDVAR;
     let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
     *initialized = true;
+    cvar.notify_all();
 }
 
 pub(crate) fn get_tray_id() -> &'static TrayIconId {
@@ -2927,6 +2928,18 @@ mod legacy_import_tests {
         assert!(!may_finish_legacy_import("default", true));
         assert!(!may_finish_legacy_import("testing", false));
         assert!(!may_finish_legacy_import("research", false));
+    }
+
+    /// After an import the manager can ask for the tray before it exists.
+    #[test]
+    fn setting_the_tray_id_wakes_a_thread_that_waits_for_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(super::get_tray_id().clone()));
+        // Let the thread get to the wait.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        super::init_tray_id(tauri::tray::TrayIconId::new("test"));
+        let id = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(id.expect("still waiting for the tray").0, "test");
     }
 
     #[test]
