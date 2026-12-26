@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ActivityWatch
+Comment=Automatic time tracking
+Categories=Utility;
+Exec={{exec}}
+Icon={{icon}}
+StartupWMClass=aw-tauri
+Terminal=false
+Type=Application

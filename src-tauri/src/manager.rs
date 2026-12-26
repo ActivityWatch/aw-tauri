@@ -116,6 +116,24 @@ impl Module {
     }
 }
 
+/// Automatic restarts allowed before a module is left stopped.
+const MAX_AUTO_RESTARTS: u32 = 3;
+
+/// Outcome of [`ManagerState::plan_restart`].
+#[derive(Debug, PartialEq, Eq)]
+enum RestartPlan {
+    /// A stop was requested (or the module is unknown): nothing to do.
+    Skip,
+    Retry {
+        delay_secs: u64,
+        restart_count: u32,
+        generation: u64,
+    },
+    GiveUp {
+        generation: u64,
+    },
+}
+
 /// Tray menu ID for the "Enable notifications" toggle.
 pub(crate) const NOTIFY_TOGGLE_ID: &str = "notify_toggle";
 
@@ -209,18 +227,22 @@ impl ManagerState {
         }
         debug!("Modules: {:?}", self.modules);
     }
-    fn stopped_module(&mut self, name: &str, pid: u32) {
+    /// Returns false for a stale exit from a process that is no longer the tracked one.
+    fn stopped_module(&mut self, name: &str, pid: u32) -> bool {
         info!("Stopped module: {name} (pid {pid})");
         if let Some(module) = self.modules.get_mut(name) {
             // Drop Stopped messages from a process that is no longer the tracked one.
             // This prevents a delayed exit from an old process clobbering a replacement
             // that was started while the old one was shutting down (rapid toggle race).
-            if module.pid.is_some() && module.pid != Some(pid) {
+            // Started always precedes Stopped for the same process, so the live process is the one
+            // we track. A `None` pid means the module was reset for a replacement (notify
+            // re-enable) that hasn't reported Started yet, so an exit then is the old process's.
+            if module.pid != Some(pid) {
                 debug!(
                     "Ignoring stale Stopped for {name}: pid {pid} ≠ tracked {:?}",
                     module.pid
                 );
-                return;
+                return false;
             }
             module.run_state = Some(false);
             module.pid = None;
@@ -233,6 +255,43 @@ impl ManagerState {
             {
                 module.restart_count = 0;
             }
+        }
+        true
+    }
+
+    /// Records the exit of `pid` and decides what follows. The only input from the process is its
+    /// pid, never its exit status. A stale exit (replacement already running or being started) must
+    /// not schedule a restart: modules usually exit 0 on SIGTERM, so a rapid stop/start toggle hits
+    /// this.
+    fn plan_for_exit(&mut self, name: &str, pid: u32) -> RestartPlan {
+        if self.stopped_module(name, pid) {
+            self.plan_restart(name)
+        } else {
+            RestartPlan::Skip
+        }
+    }
+
+    /// What to do after `name` exited without our having asked it to stop. The exit status
+    /// doesn't matter: a module that returns 0 on its own (aw-awatcher on X11 when no window
+    /// has focus at startup) is as dead as one that crashed. A stop request (`pending_shutdown`:
+    /// tray toggle, quit) is the only thing that makes an exit expected.
+    fn plan_restart(&self, name: &str) -> RestartPlan {
+        let Some(module) = self.modules.get(name) else {
+            return RestartPlan::Skip;
+        };
+        if module.pending_shutdown {
+            return RestartPlan::Skip;
+        }
+        let generation = module.generation;
+        if module.restart_count < MAX_AUTO_RESTARTS {
+            // Exponential backoff: restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
+            RestartPlan::Retry {
+                delay_secs: 2u64.pow(module.restart_count + 1),
+                restart_count: module.restart_count,
+                generation,
+            }
+        } else {
+            RestartPlan::GiveUp { generation }
         }
     }
 
@@ -317,12 +376,12 @@ impl ManagerState {
         self.notify_enabled = enabled;
         NOTIFY_ENABLED_GLOBAL.store(enabled, AtomicOrdering::Relaxed);
         // Sync the tray checkmark via the cached item
-        if let Ok(cache) = TRAY_MENU_CACHE.lock() {
-            if let Some(c) = cache.as_ref() {
-                if let Some(item) = c.notify_item.as_ref() {
-                    let _ = item.set_checked(enabled);
-                }
-            }
+        let notify_item = TRAY_MENU_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref()?.notify_item.clone());
+        if let Some(item) = notify_item {
+            let _ = item.set_checked(enabled);
         }
         // Start or stop the module immediately
         if enabled {
@@ -357,7 +416,22 @@ struct TrayMenuCache {
     notify_item: Option<CheckMenuItem<Wry>>,
 }
 
+/// Never hold this lock across a Tauri menu call. Off the main thread those calls wait for the
+/// main thread, which takes this lock itself when the notify toggle is clicked. Clone the items
+/// out and release the lock first.
 static TRAY_MENU_CACHE: Mutex<Option<TrayMenuCache>> = Mutex::new(None);
+
+/// Make a checkmark match `current()`, which another thread may change while `set_checked` waits
+/// for the main thread. Repeats until the value it set is still the current one.
+fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
+    loop {
+        let checked = current();
+        set_checked(checked);
+        if current() == checked {
+            return;
+        }
+    }
+}
 
 fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEvent>>) {
     // In mini mode, forward state to the mini event loop instead of Tauri
@@ -391,32 +465,48 @@ fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEv
         .filter(|(_, run_state)| run_state.is_some())
         .map(|(name, _)| name.clone())
         .collect();
-    let mut cache = TRAY_MENU_CACHE
+    // Same running group as last build: ordering is unchanged, so only sync checked state.
+    let cached_items = TRAY_MENU_CACHE
         .lock()
-        .expect("Failed to lock tray menu cache");
-    match cache.as_ref() {
-        // Same running group as last build: ordering is unchanged, so only sync checked state.
-        Some(c) if c.running_keys == running_keys => {
-            for (name, run_state) in modules.iter() {
-                if let (Some(item), Some(running)) = (c.module_items.get(name), run_state) {
-                    if let Err(e) = item.set_checked(*running) {
-                        error!("Failed to update tray checked state for {name}: {e}");
-                    }
+        .expect("Failed to lock tray menu cache")
+        .as_ref()
+        .filter(|c| c.running_keys == running_keys)
+        .map(|c| c.module_items.clone());
+    if let Some(module_items) = cached_items {
+        for (name, run_state) in modules.iter() {
+            if let (Some(item), Some(running)) = (module_items.get(name), run_state) {
+                if let Err(e) = item.set_checked(*running) {
+                    error!("Failed to update tray checked state for {name}: {e}");
                 }
             }
-            trace!("synced tray menu state");
         }
-        // First build, or a module joined the running group: rebuild to reorder the menu.
-        _ => {
-            let (module_items, notify_item) = build_tray_menu(app, modules);
-            *cache = Some(TrayMenuCache {
-                module_items,
-                running_keys,
-                notify_item,
-            });
-            trace!("built tray menu");
-        }
+        trace!("synced tray menu state");
+        return;
     }
+
+    // First build, or a module joined the running group: rebuild to reorder the menu.
+    let (module_items, notify_item) = build_tray_menu(app, modules);
+    let previous = TRAY_MENU_CACHE
+        .lock()
+        .expect("Failed to lock tray menu cache")
+        .replace(TrayMenuCache {
+            module_items,
+            running_keys,
+            notify_item: notify_item.clone(),
+        });
+    drop(previous);
+    // A notify toggle during the build updated the previous menu's item, not this one.
+    if let Some(item) = notify_item {
+        sync_checked(
+            || NOTIFY_ENABLED_GLOBAL.load(AtomicOrdering::Relaxed),
+            |checked| {
+                if let Err(e) = item.set_checked(checked) {
+                    error!("Failed to update tray notify state: {e}");
+                }
+            },
+        );
+    }
+    trace!("built tray menu");
 }
 
 fn build_tray_menu(
@@ -889,76 +979,62 @@ fn handle(
                     }
                 }
                 ModuleMessage::Stopped { name, pid, output } => {
-                    state_guard.stopped_module(&name, pid);
                     let name_clone = name.clone();
+                    // Exit status only changes how loudly we log. Whether to restart depends
+                    // on whether a stop was requested (see `ManagerState::plan_restart`).
                     if output.status.success() {
-                        info!("Module {name} exited successfully");
+                        info!("Module {name} exited with status 0");
                     } else {
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
-                        thread::spawn(move || {
-                            let (should_restart, restart_info, generation) = {
-                                let state_guard = state_clone
+                    }
+                    let plan = state_guard.plan_for_exit(&name, pid);
+                    if plan != RestartPlan::Skip {
+                        let exited_zero = output.status.success();
+                        thread::spawn(move || match plan {
+                            RestartPlan::Skip => {}
+                            RestartPlan::Retry {
+                                delay_secs: secs,
+                                restart_count,
+                                generation,
+                            } => {
+                                let attempt = restart_count + 1;
+                                let how = if exited_zero { "exited" } else { "crashed" };
+                                // One log line per restart attempt (max 3 total with limit case).
+                                error!(
+                                    "Module {name_clone} {how} unexpectedly (attempt {attempt} of {MAX_AUTO_RESTARTS}); restarting in {secs}s"
+                                );
+                                show_module_warning(
+                                    &event_tx_for_restart,
+                                    &name_clone,
+                                    &format!(
+                                        "Stopped unexpectedly. Restarting in {secs} seconds…\n\
+                                         Automatic retry {attempt} of {MAX_AUTO_RESTARTS} — you don’t need to do anything yet."
+                                    ),
+                                    module_alert_ui::StatusKind::Warning,
+                                );
+
+                                thread::sleep(Duration::from_secs(secs));
+
+                                let mut state_guard = state_clone
                                     .lock()
                                     .expect("Failed to acquire manager_state lock");
-                                let module = state_guard.modules.get(&name_clone);
 
-                                // If shutdown is pending, exit early
-                                if module.is_some_and(|m| m.pending_shutdown) {
-                                    return; // Exit the entire thread
+                                let Some(module) = state_guard.modules.get_mut(&name_clone) else {
+                                    return;
+                                };
+                                // The user may have started the module during the backoff (and
+                                // maybe stopped it again, or it crashed and scheduled its own
+                                // retry). Any start since the crash supersedes this retry.
+                                if module.generation != generation || module.pending_shutdown {
+                                    debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
+                                    return;
                                 }
-
-                                let restart_count = module.map_or(0, |m| m.restart_count);
-                                let generation = module.map_or(0, |m| m.generation);
-                                if restart_count < 3 {
-                                    // Exponential backoff: 2^(restart_count + 1) seconds
-                                    // restart_count 0 -> 2 seconds, 1 -> 4 seconds, 2 -> 8 seconds
-                                    let delay_secs = 2u64.pow(restart_count + 1);
-                                    (true, Some((delay_secs, restart_count)), generation)
-                                } else {
-                                    (false, None, generation)
-                                }
-                            };
-
-                            if should_restart {
-                                if let Some((secs, restart_count)) = restart_info {
-                                    let attempt = restart_count + 1;
-                                    // One log line per restart attempt (max 3 total with limit case).
-                                    error!(
-                                        "Module {name_clone} crashed (attempt {attempt} of 3); restarting in {secs}s"
-                                    );
-                                    show_module_warning(
-                                        &event_tx_for_restart,
-                                        &name_clone,
-                                        &format!(
-                                            "Stopped unexpectedly. Restarting in {secs} seconds…\n\
-                                             Automatic retry {attempt} of 3 — you don’t need to do anything yet."
-                                        ),
-                                        module_alert_ui::StatusKind::Warning,
-                                    );
-
-                                    thread::sleep(Duration::from_secs(secs));
-
-                                    let mut state_guard = state_clone
-                                        .lock()
-                                        .expect("Failed to acquire manager_state lock");
-
-                                    let Some(module) = state_guard.modules.get_mut(&name_clone)
-                                    else {
-                                        return;
-                                    };
-                                    // The user may have started the module during the backoff (and
-                                    // maybe stopped it again, or it crashed and scheduled its own
-                                    // retry). Any start since the crash supersedes this retry.
-                                    if module.generation != generation || module.pending_shutdown {
-                                        debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
-                                        return;
-                                    }
-                                    module.restart_count = restart_count + 1;
-                                    // start_module falls back to the args this module was last started with
-                                    state_guard.start_module(&name_clone, None);
-                                }
-                            } else {
+                                module.restart_count = restart_count + 1;
+                                // start_module falls back to the args this module was last started with
+                                state_guard.start_module(&name_clone, None);
+                            }
+                            RestartPlan::GiveUp { generation } => {
                                 // Restart limit reached — update UI; no 4th log line (cap is 3).
                                 // Release the manager lock before showing the alert: building its
                                 // window waits on the UI thread, which may itself be waiting for
@@ -987,11 +1063,17 @@ fn handle(
                                 );
                             }
                         });
-
+                    }
+                    debug!(
+                        "Module {name} stdout: {}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                    if output.status.success() {
                         debug!(
-                            "Module {name} stdout: {}",
-                            String::from_utf8_lossy(&output.stdout)
+                            "Module {name} stderr: {}",
+                            String::from_utf8_lossy(&output.stderr)
                         );
+                    } else {
                         error!(
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
@@ -1057,12 +1139,7 @@ fn start_generic_module_thread(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
-        // Use custom args if provided, otherwise only pass port arg if it's not the default (5600)
-        if let Some(ref args) = custom_args {
-            command.args(args);
-        } else if server_port != 5600 {
-            command.args(["--port", server_port.to_string().as_str()]);
-        }
+        command.args(generic_module_args(custom_args.as_deref(), server_port));
 
         // Set creation flags on Windows to hide console window
         #[cfg(windows)]
@@ -1149,6 +1226,27 @@ fn start_generic_module_thread(
         })
         .expect("Failed to send module stopped message");
     });
+}
+
+/// Arguments for a generic module: the server port when that is not the default (5600), then
+/// its custom args, so a module with unrelated custom args still finds a server on another
+/// port. The port goes first because custom args may hold a subcommand or a `--` terminator,
+/// after which an appended `--port` would be misread. A `--port` the user wrote into the
+/// custom args wins, but only before the first `--`: anything after it belongs to a wrapped
+/// program, not the module.
+fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
+    let custom = custom_args.unwrap_or_default();
+    let has_port = custom
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--port" || a.starts_with("--port="));
+    let mut args = Vec::with_capacity(custom.len() + 2);
+    if server_port != 5600 && !has_port {
+        args.push("--port".to_string());
+        args.push(server_port.to_string());
+    }
+    args.extend_from_slice(custom);
+    args
 }
 
 fn start_notify_module_thread(
@@ -1669,6 +1767,51 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_module_args_add_the_server_port_before_custom_args() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5611),
+            ["--port", "5611", "--poll-interval", "30"]
+        );
+        assert_eq!(generic_module_args(None, 5611), ["--port", "5611"]);
+        // A subcommand and a `--` terminator stay after the port, so they still parse.
+        let sub = vec!["daemon".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&sub), 5611),
+            ["--port", "5611", "daemon"]
+        );
+        let terminated = vec!["--".to_string(), "x".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&terminated), 5611),
+            ["--port", "5611", "--", "x"]
+        );
+    }
+
+    #[test]
+    fn generic_module_args_leave_the_default_port_and_explicit_ports_alone() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5600),
+            ["--poll-interval", "30"]
+        );
+        assert!(generic_module_args(None, 5600).is_empty());
+        for explicit in [vec!["--port", "5700"], vec!["--port=5700"]] {
+            let explicit: Vec<String> = explicit.into_iter().map(String::from).collect();
+            assert_eq!(generic_module_args(Some(&explicit), 5611), explicit);
+        }
+        // A `--port` after `--` belongs to the wrapped program, so the module still gets ours.
+        for wrapped in [
+            vec!["--", "some-cmd", "--port", "8080"],
+            vec!["--", "some-cmd", "--port=8080"],
+        ] {
+            let wrapped: Vec<String> = wrapped.into_iter().map(String::from).collect();
+            let mut expected = vec!["--port".to_string(), "5611".to_string()];
+            expected.extend(wrapped.iter().cloned());
+            assert_eq!(generic_module_args(Some(&wrapped), 5611), expected);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1794,6 +1937,21 @@ mod tests {
     }
 
     #[test]
+    fn sync_checked_follows_a_change_made_while_setting() {
+        let current = std::cell::Cell::new(false);
+        let shown = std::cell::RefCell::new(Vec::new());
+        sync_checked(
+            || current.get(),
+            |checked| {
+                shown.borrow_mut().push(checked);
+                // The user toggles while the first update waits for the main thread.
+                current.set(true);
+            },
+        );
+        assert_eq!(*shown.borrow(), [false, true]);
+    }
+
+    #[test]
     fn autostart_names_follow_notify_opt_in() {
         let listed = ["aw-awatcher", "aw-notify", "aw-sync"];
         // Listed but not opted in: skipped.
@@ -1873,15 +2031,95 @@ mod tests {
         assert_eq!(state.modules["aw-watcher"].restart_count, 2);
     }
 
-    /// Runs `script` through the generic module path and returns its Stopped output.
+    /// aw-awatcher on X11 exits 0 right after startup when no window has focus. The exit status
+    /// never reaches the restart decision, so the same plan applies to it as to a crash.
+    #[test]
+    fn unrequested_exit_is_restarted_with_capped_backoff() {
+        for (count, secs) in [(0, 2), (1, 4), (2, 8)] {
+            let mut state = state_with_module("aw-awatcher", count, Some(Instant::now()));
+            assert!(state.stopped_module("aw-awatcher", 1234));
+            assert_eq!(
+                state.plan_restart("aw-awatcher"),
+                RestartPlan::Retry {
+                    delay_secs: secs,
+                    restart_count: count,
+                    generation: 1,
+                }
+            );
+        }
+        let mut state = state_with_module("aw-awatcher", MAX_AUTO_RESTARTS, Some(Instant::now()));
+        state.stopped_module("aw-awatcher", 1234);
+        assert_eq!(
+            state.plan_restart("aw-awatcher"),
+            RestartPlan::GiveUp { generation: 1 }
+        );
+    }
+
+    #[test]
+    fn requested_stop_is_not_restarted() {
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        // stop_module sends a real SIGTERM to the tracked pid, and the fixture's 1234 may belong
+        // to an unrelated process. Track a pid-less module instead (a stop still marks it).
+        state.modules.get_mut("aw-awatcher").unwrap().pid = None;
+        state.stop_module("aw-awatcher"); // tray toggle or quit
+        assert!(state.modules["aw-awatcher"].pending_shutdown);
+        state.modules.get_mut("aw-awatcher").unwrap().pid = Some(1234);
+        assert_eq!(state.plan_for_exit("aw-awatcher", 1234), RestartPlan::Skip);
+    }
+
+    #[test]
+    fn stale_exit_is_not_planned_for_restart() {
+        // Rapid toggle: the replacement (pid 1234) is already tracked when the old process's
+        // exit arrives.
+        let mut state = state_with_module("aw-awatcher", 0, Some(Instant::now()));
+        assert_eq!(state.plan_for_exit("aw-awatcher", 999), RestartPlan::Skip);
+        assert_eq!(state.modules["aw-awatcher"].pid, Some(1234));
+    }
+
+    /// aw-notify disabled and re-enabled before the old process's exit is processed:
+    /// `set_notify_enabled(true)` clears the pid and the replacement hasn't reported Started, so
+    /// the old process's exit 0 arrives with no tracked pid. It must not plan a retry.
+    #[test]
+    fn stale_exit_with_no_tracked_pid_is_not_planned_for_restart() {
+        let mut state = state_with_module("aw-notify", 0, Some(Instant::now()));
+        let module = state.modules.get_mut("aw-notify").unwrap();
+        module.pid = None;
+        module.run_state = Some(false);
+        assert_eq!(state.plan_for_exit("aw-notify", 999), RestartPlan::Skip);
+        assert_eq!(state.modules["aw-notify"].restart_count, 0);
+    }
+
+    #[test]
+    fn unknown_module_exit_is_ignored() {
+        let state = state_with_module("aw-awatcher", 0, None);
+        assert_eq!(state.plan_restart("aw-other"), RestartPlan::Skip);
+    }
+
+    /// The exit-0 case through the real spawn path: the pid and exit that `handle` receives from a
+    /// spawned module that exits 0 on its own are fed to the same decision `handle` makes.
     #[cfg(unix)]
-    fn run_generic_module(script: &str) -> std::process::Output {
+    #[test]
+    fn module_exiting_zero_by_itself_gets_restart_plan() {
+        let (pid, output) = run_generic_module("exit 0");
+        assert!(output.status.success());
+        let mut state = state_with_module("sh", 0, Some(Instant::now()));
+        state.started_module("sh", pid, None);
+        assert!(matches!(
+            state.plan_for_exit("sh", pid),
+            RestartPlan::Retry { delay_secs: 2, .. }
+        ));
+    }
+
+    /// Runs `script` through the generic module path and returns the pid and output of its
+    /// Stopped message.
+    #[cfg(unix)]
+    fn run_generic_module(script: &str) -> (u32, std::process::Output) {
         let (tx, rx) = channel();
         let args = vec!["-c".to_string(), script.to_string()];
         start_generic_module_thread("sh".into(), "/bin/sh".into(), Some(args), 5600, tx);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(ModuleMessage::Stopped { output, .. }) => return output,
+                Ok(ModuleMessage::Stopped { pid, output, .. }) => return (pid, output),
                 Ok(_) => continue,
                 Err(e) => panic!("module never stopped: {e}"),
             }
@@ -1931,7 +2169,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generic_module_captures_stderr() {
-        let output = run_generic_module("echo boom >&2; exit 3");
+        let (_, output) = run_generic_module("echo boom >&2; exit 3");
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stderr, b"boom\n");
     }
@@ -1940,7 +2178,7 @@ mod tests {
     #[test]
     fn generic_module_keeps_only_output_tail() {
         // ~1 MiB on stdout, then a marker that must survive in the tail.
-        let output =
+        let (_, output) =
             run_generic_module("head -c 1048576 /dev/zero | tr '\\0' x; echo; echo tail-marker");
         assert!(output.status.success());
         assert!(output.stdout.len() <= OUTPUT_TAIL_BYTES);
