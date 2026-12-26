@@ -313,6 +313,23 @@ fn macos_install_discovery_paths(exe_path: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// Per-user Windows paths, split out from `get_discovery_paths` so it can be
+/// tested on any platform. The profile folder may be named differently from the
+/// user (`C:\Users\john.CORP`) or be on another drive, so never build it from
+/// `USERNAME`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_user_discovery_paths(home: Option<&Path>, local_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home {
+        paths.push(home.join("aw-modules"));
+    }
+    if let Some(programs) = local_data.map(|p| p.join("Programs")) {
+        paths.push(programs.join("ActivityWatch-Tauri"));
+        paths.push(programs.join("ActivityWatch"));
+    }
+    paths
+}
+
 /// User-level discovery paths, written into a new `config.toml` as defaults.
 ///
 /// Install-relative paths (`get_install_discovery_paths`) are deliberately not
@@ -350,18 +367,10 @@ pub fn get_discovery_paths() -> Vec<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows: User-specific and system paths
-        if let Ok(username) = std::env::var("USERNAME") {
-            discovery_paths.push(PathBuf::from(format!(r"C:/Users/{}/aw-modules", username)));
-            discovery_paths.push(PathBuf::from(format!(
-                r"C:/Users/{}/AppData/Local/Programs/ActivityWatch-Tauri",
-                username
-            )));
-            discovery_paths.push(PathBuf::from(format!(
-                r"C:/Users/{}/AppData/Local/Programs/ActivityWatch",
-                username
-            )));
-        }
+        discovery_paths.extend(windows_user_discovery_paths(
+            dirs::home_dir().as_deref(),
+            dirs::data_local_dir().as_deref(),
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -621,6 +630,20 @@ mod tests {
         assert!(linux_install_discovery_paths(None, None).is_empty());
         assert!(macos_install_discovery_paths(None).is_empty());
         assert!(windows_install_discovery_paths(None).is_empty());
+    }
+
+    #[test]
+    fn test_windows_user_paths_use_profile_folder() {
+        let home = PathBuf::from("D:/Profiles/john.CORP");
+        let local = home.join("AppData").join("Local");
+        assert_eq!(
+            windows_user_discovery_paths(Some(&home), Some(&local)),
+            vec![
+                home.join("aw-modules"),
+                local.join("Programs").join("ActivityWatch-Tauri"),
+                local.join("Programs").join("ActivityWatch"),
+            ]
+        );
     }
 
     #[cfg(target_os = "linux")]
