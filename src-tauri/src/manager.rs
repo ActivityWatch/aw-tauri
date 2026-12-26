@@ -1116,6 +1116,46 @@ fn start_module_thread(
     start_generic_module_thread(name, path, custom_args, server_port, tx);
 }
 
+/// Reach the server on this computer although a proxy is set.
+///
+/// With `http_proxy` set, many HTTP libraries send requests for 127.0.0.1 to the proxy too, which
+/// can't answer them: modules record nothing, and our own window stays empty. Servers elsewhere are
+/// still reached through the proxy. Call it before any thread starts; modules inherit it.
+pub(crate) fn bypass_proxy_for_local_server() {
+    if let Some(value) = no_proxy_with_local_hosts(|name| env::var(name).ok()) {
+        // Programs differ in which spelling they read first. Windows treats both as one.
+        env::set_var("NO_PROXY", &value);
+        #[cfg(not(windows))]
+        env::set_var("no_proxy", &value);
+    }
+}
+
+/// The user's own `NO_PROXY` entries plus this computer, or `None` if nothing needs to change.
+fn no_proxy_with_local_hosts(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // Without a proxy variable, leave the environment alone: on Windows and macOS, NO_PROXY alone
+    // makes Python ignore the proxy from the system settings.
+    let proxy_is_set = ["http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .flat_map(|name| [name.to_string(), name.to_uppercase()])
+        .any(|name| var(&name).is_some_and(|value| !value.is_empty()));
+    if !proxy_is_set {
+        return None;
+    }
+    let own = ["NO_PROXY", "no_proxy"].map(|name| var(name).unwrap_or_default());
+    let mut hosts: Vec<&str> = Vec::new();
+    let entries = own.iter().flat_map(|value| value.split(',')).map(str::trim);
+    for host in entries.chain(["127.0.0.1", "localhost", "::1"]) {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    // "*" (no proxy at all) in one spelling wins over a list in the other.
+    if hosts.contains(&"*") {
+        return Some("*".to_string());
+    }
+    Some(hosts.join(","))
+}
+
 fn start_generic_module_thread(
     name: String,
     path: PathBuf,
@@ -1813,6 +1853,48 @@ mod tests {
     }
 
     use super::*;
+
+    fn no_proxy(vars: &[(&str, &str)]) -> Option<String> {
+        no_proxy_with_local_hosts(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn modules_reach_the_local_server_when_a_proxy_is_set() {
+        let proxy = "http://proxy.example:3128";
+        for name in ["http_proxy", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                no_proxy(&[(name, proxy)]).as_deref(),
+                Some("127.0.0.1,localhost,::1"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "localhost, .corp.example")
+            ])
+            .as_deref(),
+            Some("localhost,.corp.example,127.0.0.1,::1"),
+            "the user's own entries stay"
+        );
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "*"),
+                ("no_proxy", ".corp.example")
+            ])
+            .as_deref(),
+            Some("*"),
+            "no proxy at all, in both spellings"
+        );
+        for unchanged in [&[][..], &[("http_proxy", "")], &[("NO_PROXY", "a")]] {
+            assert_eq!(no_proxy(unchanged), None, "{unchanged:?}");
+        }
+    }
 
     #[test]
     fn literal_backslash_split_keeps_windows_paths() {

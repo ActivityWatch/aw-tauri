@@ -1708,6 +1708,7 @@ pub fn run() {
     if cli_args.verbose {
         std::env::set_var("AW_DEBUG", "1");
     }
+    manager::bypass_proxy_for_local_server();
 
     // Initialize logging
     if let Err(e) = logging::setup_logging() {
