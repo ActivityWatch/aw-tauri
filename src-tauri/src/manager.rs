@@ -376,12 +376,12 @@ impl ManagerState {
         self.notify_enabled = enabled;
         NOTIFY_ENABLED_GLOBAL.store(enabled, AtomicOrdering::Relaxed);
         // Sync the tray checkmark via the cached item
-        if let Ok(cache) = TRAY_MENU_CACHE.lock() {
-            if let Some(c) = cache.as_ref() {
-                if let Some(item) = c.notify_item.as_ref() {
-                    let _ = item.set_checked(enabled);
-                }
-            }
+        let notify_item = TRAY_MENU_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref()?.notify_item.clone());
+        if let Some(item) = notify_item {
+            let _ = item.set_checked(enabled);
         }
         // Start or stop the module immediately
         if enabled {
@@ -416,7 +416,22 @@ struct TrayMenuCache {
     notify_item: Option<CheckMenuItem<Wry>>,
 }
 
+/// Never hold this lock across a Tauri menu call. Off the main thread those calls wait for the
+/// main thread, which takes this lock itself when the notify toggle is clicked. Clone the items
+/// out and release the lock first.
 static TRAY_MENU_CACHE: Mutex<Option<TrayMenuCache>> = Mutex::new(None);
+
+/// Make a checkmark match `current()`, which another thread may change while `set_checked` waits
+/// for the main thread. Repeats until the value it set is still the current one.
+fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
+    loop {
+        let checked = current();
+        set_checked(checked);
+        if current() == checked {
+            return;
+        }
+    }
+}
 
 fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEvent>>) {
     // In mini mode, forward state to the mini event loop instead of Tauri
@@ -450,32 +465,48 @@ fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEv
         .filter(|(_, run_state)| run_state.is_some())
         .map(|(name, _)| name.clone())
         .collect();
-    let mut cache = TRAY_MENU_CACHE
+    // Same running group as last build: ordering is unchanged, so only sync checked state.
+    let cached_items = TRAY_MENU_CACHE
         .lock()
-        .expect("Failed to lock tray menu cache");
-    match cache.as_ref() {
-        // Same running group as last build: ordering is unchanged, so only sync checked state.
-        Some(c) if c.running_keys == running_keys => {
-            for (name, run_state) in modules.iter() {
-                if let (Some(item), Some(running)) = (c.module_items.get(name), run_state) {
-                    if let Err(e) = item.set_checked(*running) {
-                        error!("Failed to update tray checked state for {name}: {e}");
-                    }
+        .expect("Failed to lock tray menu cache")
+        .as_ref()
+        .filter(|c| c.running_keys == running_keys)
+        .map(|c| c.module_items.clone());
+    if let Some(module_items) = cached_items {
+        for (name, run_state) in modules.iter() {
+            if let (Some(item), Some(running)) = (module_items.get(name), run_state) {
+                if let Err(e) = item.set_checked(*running) {
+                    error!("Failed to update tray checked state for {name}: {e}");
                 }
             }
-            trace!("synced tray menu state");
         }
-        // First build, or a module joined the running group: rebuild to reorder the menu.
-        _ => {
-            let (module_items, notify_item) = build_tray_menu(app, modules);
-            *cache = Some(TrayMenuCache {
-                module_items,
-                running_keys,
-                notify_item,
-            });
-            trace!("built tray menu");
-        }
+        trace!("synced tray menu state");
+        return;
     }
+
+    // First build, or a module joined the running group: rebuild to reorder the menu.
+    let (module_items, notify_item) = build_tray_menu(app, modules);
+    let previous = TRAY_MENU_CACHE
+        .lock()
+        .expect("Failed to lock tray menu cache")
+        .replace(TrayMenuCache {
+            module_items,
+            running_keys,
+            notify_item: notify_item.clone(),
+        });
+    drop(previous);
+    // A notify toggle during the build updated the previous menu's item, not this one.
+    if let Some(item) = notify_item {
+        sync_checked(
+            || NOTIFY_ENABLED_GLOBAL.load(AtomicOrdering::Relaxed),
+            |checked| {
+                if let Err(e) = item.set_checked(checked) {
+                    error!("Failed to update tray notify state: {e}");
+                }
+            },
+        );
+    }
+    trace!("built tray menu");
 }
 
 fn build_tray_menu(
@@ -1903,6 +1934,21 @@ mod tests {
         let module = state.modules.get_mut("aw-watcher").unwrap();
         assert!(module.stop_after_restart_limit(module.generation));
         assert!(module.pending_shutdown);
+    }
+
+    #[test]
+    fn sync_checked_follows_a_change_made_while_setting() {
+        let current = std::cell::Cell::new(false);
+        let shown = std::cell::RefCell::new(Vec::new());
+        sync_checked(
+            || current.get(),
+            |checked| {
+                shown.borrow_mut().push(checked);
+                // The user toggles while the first update waits for the main thread.
+                current.set(true);
+            },
+        );
+        assert_eq!(*shown.borrow(), [false, true]);
     }
 
     #[test]
