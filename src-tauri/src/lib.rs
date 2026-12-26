@@ -800,13 +800,19 @@ pub struct UserConfig {
     pub updates: UpdatesConfig,
 }
 
-/// `UserConfig` as written in the file. A missing `[autostart]` table or key
-/// takes its default; without this, deleting the `modules = [...]` line made
-/// the whole file fail to parse and every setting, port included, fell back to
-/// the defaults.
+fn default_port() -> u16 {
+    5600
+}
+
+/// `UserConfig` as written in the file. Any missing key takes its default;
+/// without this, deleting one line (`port`, `modules = [...]`) made the whole
+/// file fail to parse and every other setting fell back to the defaults, which
+/// turned update checks back on.
 #[derive(Deserialize)]
 struct UserConfigFile {
+    #[serde(default = "default_port")]
     port: u16,
+    #[serde(default = "dirs::get_discovery_paths")]
     discovery_paths: Vec<PathBuf>,
     #[serde(default)]
     autostart: AutostartConfigFile,
@@ -945,6 +951,27 @@ mod config_default_tests {
             module_names(&config.autostart),
             names(&super::default_autostart_modules(&[]))
         );
+    }
+
+    #[test]
+    fn missing_port_or_discovery_paths_keeps_the_rest_of_the_config() {
+        let rest = "[autostart]\nenabled = false\nminimized = false\nmodules = [\"aw-watcher-afk\"]\n[updates]\ncheck = false\n";
+        let custom = vec![std::path::PathBuf::from("custom-modules")];
+        let default_paths = super::dirs::get_discovery_paths();
+        for (top, port, paths) in [
+            ("discovery_paths = [\"custom-modules\"]\n", 5600, &custom),
+            ("port = 5666\n", 5666, &default_paths),
+            ("", 5600, &default_paths),
+        ] {
+            let config = super::parse_config_bytes(format!("{top}{rest}").as_bytes())
+                .expect("a missing key must not reject the user's config");
+            assert_eq!(config.port, port, "{top}");
+            assert_eq!(&config.discovery_paths, paths, "{top}");
+            assert!(!config.autostart.enabled, "{top}");
+            assert!(!config.autostart.minimized, "{top}");
+            assert_eq!(module_names(&config.autostart), vec!["aw-watcher-afk"]);
+            assert!(!config.updates.check, "update checks came back on: {top}");
+        }
     }
 
     #[test]
@@ -1092,7 +1119,7 @@ impl Default for UserConfig {
         let modules = default_autostart_modules(&discovery_paths);
 
         UserConfig {
-            port: 5600,
+            port: default_port(),
             discovery_paths,
             autostart: AutostartConfig {
                 enabled: true,
