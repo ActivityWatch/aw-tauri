@@ -1085,16 +1085,17 @@ fn start_module_thread(
     start_generic_module_thread(name, path, custom_args, server_port, tx);
 }
 
-/// Let a module reach the server on this computer although a proxy is set.
+/// Reach the server on this computer although a proxy is set.
 ///
 /// With `http_proxy` set, many HTTP libraries send requests for 127.0.0.1 to the proxy too, which
-/// can't answer them, so the module records nothing. Servers elsewhere still go through the proxy.
-fn bypass_proxy_for_local_server(command: &mut Command) {
+/// can't answer them: modules record nothing, and our own window stays empty. Servers elsewhere are
+/// still reached through the proxy. Call it before any thread starts; modules inherit it.
+pub(crate) fn bypass_proxy_for_local_server() {
     if let Some(value) = no_proxy_with_local_hosts(|name| env::var(name).ok()) {
         // Programs differ in which spelling they read first. Windows treats both as one.
-        command.env("NO_PROXY", &value);
+        env::set_var("NO_PROXY", &value);
         #[cfg(not(windows))]
-        command.env("no_proxy", &value);
+        env::set_var("no_proxy", &value);
     }
 }
 
@@ -1144,7 +1145,6 @@ fn start_generic_module_thread(
 
         // Start the child process
         let mut command = Command::new(&path);
-        bypass_proxy_for_local_server(&mut command);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
@@ -1262,7 +1262,6 @@ fn start_notify_module_thread(
 
         // Start the child process with --output-only flag
         let mut command = Command::new(&path);
-        bypass_proxy_for_local_server(&mut command);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
