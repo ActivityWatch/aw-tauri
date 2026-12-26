@@ -5,6 +5,7 @@
 use crate::{dialog_text, prepare_aw_server, profile, CliArgs, PreparedServer, UserConfig};
 use aw_datastore::{LegacyImportProgress, LegacyImportProgressCallback};
 use log::{error, info, warn};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -111,7 +112,12 @@ pub(crate) fn prepare_then_start(
                         Err(_) => break Err(panicked()),
                     }
                 };
-                finish(&app, prepared, start);
+                // On the main thread a panic ends the app. Here it would only end this
+                // thread, and leave a tray icon that says "Importing" for good.
+                let finished = catch_unwind(AssertUnwindSafe(|| finish(&app, prepared, start)));
+                if finished.is_err() {
+                    fail(&app, "ActivityWatch could not start after the import. Your history is imported; please start it again.".to_string());
+                }
             });
         }
         Ok(Startup::Prepared(prepared)) => finish(app, *prepared, start),
@@ -130,17 +136,18 @@ fn finish(
 ) {
     match prepared {
         Ok(server) => start(app, server),
-        Err(message) => {
-            // Show the error and exit once it's dismissed. Panicking here, as
-            // before, killed the process before the dialog ever appeared.
-            error!("{message}");
-            app.dialog()
-                .message(dialog_text(message))
-                .kind(MessageDialogKind::Error)
-                .title("Error")
-                .show(|_| std::process::exit(1));
-        }
+        Err(message) => fail(app, message),
     }
+}
+
+/// Show the error and exit once it's dismissed.
+fn fail(app: &AppHandle, message: String) {
+    error!("{message}");
+    app.dialog()
+        .message(dialog_text(message))
+        .kind(MessageDialogKind::Error)
+        .title("Error")
+        .show(|_| std::process::exit(1));
 }
 
 fn show_tray(
@@ -183,7 +190,7 @@ fn notify(app: &AppHandle) {
         .notification()
         .builder()
         .title("ActivityWatch")
-        .body("Importing your ActivityWatch history. The dashboard opens when that is done; the tray icon shows the progress.")
+        .body("Importing your ActivityWatch history. Tracking starts when that is done; the tray icon shows the progress.")
         .show()
     {
         warn!("Failed to show the import notification: {e}");
