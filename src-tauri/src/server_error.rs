@@ -9,12 +9,7 @@ pub(crate) enum StartupError {
 
 impl StartupError {
     pub(crate) fn port_conflict(port: u16) -> Self {
-        // A blocking client's runtime cannot be dropped inside Tokio. A short
-        // dedicated thread also makes this callable from both startup paths.
-        let activitywatch = std::thread::spawn(move || probe_activitywatch(port))
-            .join()
-            .unwrap_or(false);
-        Self::PortConflict(port_conflict_message(port, activitywatch))
+        Self::PortConflict(port_conflict_message(port, probe_activitywatch(port)))
     }
 
     /// A candidate port is held by a running ActivityWatch: starting a second server would
@@ -110,6 +105,15 @@ pub(crate) fn probe_activitywatch(port: u16) -> bool {
 }
 
 pub(crate) fn probe_activitywatch_info(port: u16) -> Option<ActivityWatchInfo> {
+    // A blocking client's runtime cannot be dropped inside Tokio. A short
+    // dedicated thread makes every caller safe from both startup paths.
+    std::thread::spawn(move || probe_blocking(port))
+        .join()
+        .ok()
+        .flatten()
+}
+
+fn probe_blocking(port: u16) -> Option<ActivityWatchInfo> {
     // Only inspect this loopback listener: never follow redirects or use
     // environment proxies. A failed/unauthorized probe stays generic.
     let client = reqwest::blocking::Client::builder()
@@ -222,6 +226,21 @@ mod tests {
             },
         );
         assert!(!identified, "the probe must not follow redirects");
+    }
+
+    #[test]
+    fn probe_is_safe_to_call_inside_a_tokio_runtime() {
+        // The GUI path reaches the probe from code that may already be inside
+        // a runtime; a blocking reqwest client panics there if built on that thread.
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        with_response(
+            response(r#"{"hostname":"local","version":"v0.14.0","testing":false}"#),
+            |port| {
+                runtime.block_on(async {
+                    assert!(probe_activitywatch_info(port).is_some());
+                });
+            },
+        );
     }
 
     #[test]
