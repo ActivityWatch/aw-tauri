@@ -232,8 +232,10 @@ fn replace_desktop_command(command: &str, expected: &str) -> Option<String> {
 // Split both path separators so the same guard can be regression-tested on Linux.
 fn is_activitywatch_executable(executable: &str) -> bool {
     let name = executable.rsplit(['/', '\\']).next().unwrap_or("");
+    // Release files are named activitywatch-tauri-v0.14.5-linux-x86_64.AppImage.
+    let ours = name.starts_with("aw-") || name.to_ascii_lowercase().starts_with("activitywatch");
     matches!(name, "aw-tauri" | "aw-tauri.exe" | "aw" | "aw.AppImage")
-        || (name.starts_with("aw-") && name.ends_with(".AppImage"))
+        || (ours && name.ends_with(".AppImage"))
 }
 
 /// Replace only the executable token, retaining the original argument suffix.
@@ -512,6 +514,27 @@ mod tests {
             ),
             Some("\"/new/aw-Activity Watch.AppImage\" --mini --port 5700".to_string())
         );
+    }
+
+    #[test]
+    fn a_downloaded_release_replaces_the_one_before() {
+        // What a user has after downloading the next version by hand.
+        assert_eq!(
+            super::replace_command_executable(
+                "/home/u/activitywatch-tauri-v0.14.5-linux-x86_64.AppImage --mini",
+                "/home/u/activitywatch-tauri-v0.14.6-linux-x86_64.AppImage"
+            ),
+            Some(
+                "\"/home/u/activitywatch-tauri-v0.14.6-linux-x86_64.AppImage\" --mini".to_string()
+            )
+        );
+        assert!(super::is_activitywatch_executable(
+            "/opt/ActivityWatch.AppImage"
+        ));
+        assert!(!super::is_activitywatch_executable("/opt/Editor.AppImage"));
+        assert!(!super::is_activitywatch_executable(
+            "/home/u/activitywatch-start.sh"
+        ));
     }
 
     #[test]

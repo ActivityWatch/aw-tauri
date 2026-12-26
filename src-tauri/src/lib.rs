@@ -33,6 +33,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod server_error;
 mod toast_identity;
 mod update_channel;
 mod updater_ui;
@@ -1298,6 +1299,15 @@ pub(crate) fn get_config() -> &'static UserConfig {
             apply_installer_marker_to_existing_config(&config_path, &marker_path, config)
         } else {
             FIRST_RUN.set(true).expect("failed to set FIRST_RUN");
+            // Record that the login registration is still due *before* the config
+            // file exists. A first start that fails (aw-qt holds the port, app
+            // closed during the import) must still count as the first one next
+            // time, and the marker may not be lost if only one of the two writes
+            // lands. No GUI, no login item to register.
+            if !is_daemon_mode() && !is_mini_mode() {
+                create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
+                autostart::begin_first_run();
+            }
             write_first_run_config(&config_path, &marker_path)
         }
     })
@@ -1314,9 +1324,19 @@ fn run_daemon() {
         .port
         .unwrap_or(if testing { 5666 } else { config.port });
 
-    if !is_port_available(port).expect("Failed to check port availability") {
-        eprintln!("Error: port {} is already in use", port);
-        std::process::exit(1);
+    match is_port_available(port) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("{}", server_error::StartupError::port_conflict(port));
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                server_error::StartupError::from_port_check(port, &error)
+            );
+            std::process::exit(1);
+        }
     }
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
@@ -1416,6 +1436,21 @@ fn run_daemon() {
     }
 }
 
+/// Show why startup failed in a dialog, and exit once it is dismissed.
+///
+/// Not a notification: somebody who just started the app must see the reason, and
+/// a notification can be missed or switched off.
+pub(crate) fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+    error!("{failure}");
+    let app = app.clone();
+    app.clone()
+        .dialog()
+        .message(dialog_text(failure.to_string()))
+        .kind(MessageDialogKind::Error)
+        .title("ActivityWatch could not start")
+        .show(move |_| app.exit(1));
+}
+
 /// Dashboard URL, server state, server config and database path.
 pub(crate) type PreparedServer = (Url, ServerState, AWConfig, String);
 
@@ -1427,21 +1462,24 @@ pub(crate) fn prepare_aw_server(
     user_config: &UserConfig,
     cli_args: &CliArgs,
     on_progress: impl Fn(LegacyImportProgress) + Send + Sync + 'static,
-) -> Result<PreparedServer, String> {
+) -> Result<PreparedServer, server_error::StartupError> {
     let testing = cli_args.testing;
-    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
 
     // Port priority: CLI flag > testing default (5666) > config file
     let port = cli_args
         .port
         .unwrap_or(if testing { 5666 } else { user_config.port });
-    aw_config.port = port;
 
     // Check port availability before opening the datastore — opening the SQLite
     // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
-    if !is_port_available(port).map_err(|e| format!("Failed to check port availability: {e}"))? {
-        return Err(format!("Port {} is already in use", port));
+    if !is_port_available(port)
+        .map_err(|e| server_error::StartupError::from_port_check(port, &e))?
+    {
+        return Err(server_error::StartupError::port_conflict(port));
     }
+
+    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
+    aw_config.port = port;
 
     let db_path = aw_server::dirs::db_path(&cli_args.profile)
         .map_err(|_| "Failed to get db path".to_string())?
@@ -1460,7 +1498,9 @@ pub(crate) fn prepare_aw_server(
             info!("Using webui path: {}", path_str);
             Some(asset_path)
         } else {
-            return Err("Path set via env var AW_WEBUI_DIR does not exist".to_string());
+            return Err("Path set via env var AW_WEBUI_DIR does not exist"
+                .to_string()
+                .into());
         }
     } else {
         info!("Using bundled assets");
@@ -1483,6 +1523,61 @@ pub(crate) fn prepare_aw_server(
     }
     let dashboard_url = build_dashboard_url(port, dashboard_api_key);
     Ok((dashboard_url, server_state, aw_config, db_path))
+}
+
+/// Run the server, reporting on `bound` once it is actually listening.
+///
+/// `prepare_aw_server` only checks that the port is free, and it can spend a long
+/// time importing data before this runs, so aw-qt may take the port in between.
+/// `ignite` does not bind either — Rocket binds inside `launch`, and only reaches
+/// `on_liftoff` once the listener is bound. That is the first moment a start can
+/// be called successful, so the signal comes from there.
+#[allow(clippy::result_large_err)] // the type is Rocket's, and this runs once
+async fn run_server(
+    server_state: ServerState,
+    aw_config: AWConfig,
+    bound: mpsc::Sender<()>,
+) -> Result<(), rocket::Error> {
+    // A fairing closure must be `Sync`, and `mpsc::Sender` is not, hence the lock.
+    let bound = std::sync::Arc::new(Mutex::new(bound));
+    let rocket = build_rocket(server_state, aw_config).attach(rocket::fairing::AdHoc::on_liftoff(
+        "server is listening",
+        move |_rocket| {
+            let bound = bound.clone();
+            Box::pin(async move {
+                if let Ok(tx) = bound.lock() {
+                    let _ = tx.send(());
+                }
+            })
+        },
+    ));
+    rocket.launch().await.map(|_| ())
+}
+
+/// Result of waiting for the server to bind its listener.
+#[derive(Debug, PartialEq, Eq)]
+enum ListenWait {
+    Listening,
+    Failed,
+    TimedOut,
+}
+
+/// Whether the server got as far as listening on its port.
+fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWait {
+    match bound.recv_timeout(timeout) {
+        Ok(()) => ListenWait::Listening,
+        // Bind failed: leave the login item alone and keep the first-run marker.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            error!("Server exited before it started listening");
+            ListenWait::Failed
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn!(
+                "Server did not start listening within {timeout:?}; refreshing an existing login entry, first-run registration waits for the next start"
+            );
+            ListenWait::TimedOut
+        }
+    }
 }
 
 /// Run the lightweight mini mode: tray + server, no Tauri WebView.
@@ -1749,6 +1844,7 @@ pub fn run() {
     if cli_args.verbose {
         std::env::set_var("AW_DEBUG", "1");
     }
+    manager::bypass_proxy_for_local_server();
 
     // Initialize logging
     if let Err(e) = logging::setup_logging() {
@@ -1824,8 +1920,6 @@ pub fn run() {
             //TODO: Some of this setup could run concurrently. Could slash a few 100ms in startup?
             init_app_handle(app.handle().clone());
             let user_config = get_config();
-            // Bring the OS login item in line with `[autostart] enabled`.
-            autostart::sync_from_config(app.handle());
 
             // Tells the update check below that startup is complete.
             let (started_tx, mut started_rx) = tauri::async_runtime::channel(1);
@@ -1844,8 +1938,21 @@ pub fn run() {
                 // manager uses the CLI-computed port (--port / --testing) rather
                 // than the raw config-file default from get_config().port.
                 let server_port = aw_config.port;
+                // Register for login only once the server is listening. `prepare_aw_server`
+                // only checked that the port was free, and it can spend minutes importing,
+                // so aw-qt can take the port in between (see `run_server`). A slow bind
+                // past 30 s still repairs an existing login path (moved AppImage) before
+                // the tray is built; first-run registration waits for the next start so
+                // a late sync cannot override a tray toggle against the startup config
+                // snapshot.
+                let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
-                    tauri::async_runtime::spawn(build_rocket(server_state, aw_config).launch());
+                    tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
+                match wait_for_listening(&bound_rx, Duration::from_secs(30)) {
+                    ListenWait::Listening => autostart::sync_from_config(app),
+                    ListenWait::Failed => {}
+                    ListenWait::TimedOut => autostart::refresh_if_registered(app),
+                }
                 // Create main window programmatically to attach initialization script.
                 // The script intercepts clicks on external links and opens them in the system
                 // browser via the open_external Tauri command. This approach works reliably for
@@ -1959,25 +2066,33 @@ pub fn run() {
                 let server_app = app.clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let exit_code = match rocket_handle.await {
+                    let failure = match rocket_handle.await {
                         Ok(Ok(_)) => {
                             info!("Server shut down, exiting");
-                            0
+                            None
                         }
                         Ok(Err(e)) => {
                             error!("Server exited with error: {e:?}");
-                            1
+                            Some(server_error::StartupError::from_launch(server_port, &e))
                         }
                         Err(join_err) => {
                             error!("Rocket task panicked: {join_err:?}");
-                            1
+                            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
                         }
                     };
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    server_app.exit(exit_code);
+                    if let Some(failure) = failure {
+                        if failure.is_port_conflict() {
+                            show_server_error(&server_app, failure);
+                        } else {
+                            server_app.exit(1);
+                        }
+                    } else {
+                        server_app.exit(0);
+                    }
                 });
 
                 let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)
@@ -2209,9 +2324,13 @@ mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
         default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, update_prompt_body,
-        with_installer_update_opt_out, write_first_run_config, UserConfig,
+        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
+        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
+        ListenWait, ServerState, UserConfig,
     };
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn installer_opt_out_marker_disables_update_check_without_touching_other_fields() {
@@ -2411,6 +2530,21 @@ mod tests {
     }
 
     #[test]
+    fn occupied_port_explains_how_to_recover() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let args = crate::CliArgs {
+            port: Some(listener.local_addr().unwrap().port()),
+            profile: format!("port-conflict-test-{}", std::process::id()),
+            ..crate::CliArgs::default()
+        };
+        let error = match crate::prepare_aw_server(&UserConfig::default(), &args, |_| {}) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("occupied port was accepted"),
+        };
+        assert!(error.contains("Quit"), "no recovery advice: {error}");
+    }
+
+    #[test]
     fn startup_file_read_uses_defaults_for_utf16_and_loads_utf8() {
         let mut config = UserConfig::default();
         config.port = 5699;
@@ -2441,6 +2575,98 @@ mod tests {
             assert_eq!(loaded.port, if utf16 { 5600 } else { 5699 });
             assert_eq!(preserved, bytes, "loading must not rewrite the user's file");
         }
+    }
+
+    fn test_server_state(name: &str) -> (ServerState, std::path::PathBuf) {
+        let db = std::env::temp_dir().join(format!(
+            "aw-tauri-{name}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = ServerState::new(
+            aw_datastore::Datastore::new(db.to_str().unwrap().to_string(), false),
+            aw_server::endpoints::AssetResolver::new(None),
+            "test-device".to_string(),
+        );
+        (state, db)
+    }
+
+    fn remove_temp_db(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}-wal", path = path.display()));
+        let _ = std::fs::remove_file(format!("{path}-shm", path = path.display()));
+    }
+
+    /// A start that cannot listen must not look like one that worked. This is the
+    /// aw-qt case: `prepare_aw_server` saw the port free, aw-qt took it during the
+    /// import, and Rocket's bind fails. Registration for login hangs off this
+    /// signal, so it must be Failed here.
+    #[test]
+    fn a_server_that_cannot_bind_the_port_does_not_count_as_listening() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let mut aw_config = AWConfig::default();
+        aw_config.port = port;
+
+        let (tx, rx) = mpsc::channel();
+        let (state, db) = test_server_state("bound-fail");
+        let handle = tauri::async_runtime::spawn(run_server(state, aw_config, tx));
+        assert_eq!(
+            wait_for_listening(&rx, Duration::from_secs(30)),
+            ListenWait::Failed,
+            "a port already in use must not report a listening server"
+        );
+        let outcome = tauri::async_runtime::block_on(handle).expect("server task must not panic");
+        let error = outcome.expect_err("the bind failure must be reported");
+        assert!(
+            crate::server_error::StartupError::from_launch(port, &error).is_port_conflict(),
+            "the dialog must be able to name the port conflict: {error}"
+        );
+        drop(occupied);
+        remove_temp_db(&db);
+    }
+
+    /// The other half of the same signal: a server that does bind reports it, so
+    /// the caller can go on to register. Retries if another test grabs the
+    /// ephemeral port between `drop` and Rocket's bind. Aborts the task and
+    /// removes the temp DB so the test is hermetic.
+    #[test]
+    fn a_server_that_binds_reports_listening() {
+        for attempt in 0..8 {
+            let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            let mut aw_config = AWConfig::default();
+            aw_config.port = port;
+
+            let (tx, rx) = mpsc::channel();
+            let (state, db) = test_server_state("bound-ok");
+            let handle = tauri::async_runtime::spawn(run_server(state, aw_config, tx));
+            let outcome = wait_for_listening(&rx, Duration::from_secs(30));
+            handle.abort();
+            let _ = tauri::async_runtime::block_on(handle);
+            remove_temp_db(&db);
+            match outcome {
+                ListenWait::Listening => return,
+                ListenWait::Failed if attempt < 7 => continue,
+                other => panic!(
+                    "a server that binds the port must report listening (attempt {attempt}: {other:?})"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_listening_times_out_when_the_server_has_not_bound() {
+        let (_tx, rx) = mpsc::channel();
+        assert_eq!(
+            wait_for_listening(&rx, Duration::from_millis(20)),
+            ListenWait::TimedOut
+        );
+        assert_ne!(ListenWait::TimedOut, ListenWait::Failed);
     }
 
     #[test]

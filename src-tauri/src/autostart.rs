@@ -115,8 +115,74 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
         return Err(e);
     }
 
+    finish_first_run(&get_config_path());
     info!("Autostart set to {} (config and OS in sync)", enabled);
     Ok(actual)
+}
+
+/// Marks the first-run login registration as still due.
+///
+/// The config file exists from the first start on, even if that start fails or
+/// is cut off (port in use, app closed during a long import). Without the
+/// marker the next start would not count as the first one and would never
+/// register the app. [`finish_first_run`] removes it.
+pub fn begin_first_run() {
+    if *crate::is_first_run() {
+        let marker = first_run_marker(&get_config_path());
+        if let Err(e) = fs::write(&marker, "") {
+            warn!("Failed to write {}: {e}", marker.display());
+        }
+    }
+}
+
+fn first_run_marker(config_path: &Path) -> std::path::PathBuf {
+    config_path.with_extension("autostart-pending")
+}
+
+/// Written into the pending marker after a verified OS mismatch so the next
+/// launch retries once and then gives up.
+const FIRST_RUN_MISMATCH_RETRY: &str = "mismatch";
+
+fn first_run_pending(first_run: bool, config_path: &Path) -> bool {
+    first_run || first_run_marker(config_path).exists()
+}
+
+fn first_run_mismatch_retried(config_path: &Path) -> bool {
+    fs::read_to_string(first_run_marker(config_path))
+        .map(|s| s.trim() == FIRST_RUN_MISMATCH_RETRY)
+        .unwrap_or(false)
+}
+
+/// Whether to clear the first-run marker after an OS registration attempt.
+///
+/// `os_ok` is the plugin call returning `Ok`. `read_back_matches` is
+/// `Some(true)` when the OS confirms the requested state, `Some(false)` when
+/// it still disagrees (a silent no-op), and `None` when the OS could not be
+/// read (the macOS AppleScript path). An unreadable OS is treated as done so
+/// the marker cannot re-register a login item the user then removes. A
+/// verified mismatch is retried once.
+fn should_finish_first_run(
+    os_ok: bool,
+    read_back_matches: Option<bool>,
+    mismatch_already_retried: bool,
+) -> bool {
+    if !os_ok {
+        return false;
+    }
+    match read_back_matches {
+        Some(true) | None => true,
+        Some(false) => mismatch_already_retried,
+    }
+}
+
+fn finish_first_run(config_path: &Path) {
+    let marker = first_run_marker(config_path);
+    match fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            warn!("Failed to remove {}: {e}", marker.display())
+        }
+        _ => {}
+    }
 }
 
 /// Reconciles the autostart state at application startup.
@@ -130,7 +196,9 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 ///
 /// On a fresh install, before any config file has been written, the default
 /// config value (`enabled = true`) is applied to the OS to set up the initial
-/// login entry.  After that first run the OS state takes precedence.
+/// login entry.  After that first run the OS state takes precedence.  A first
+/// run that did not get as far as registering is repeated on the next launch
+/// (see [`begin_first_run`]).
 pub fn sync_from_config(app: &AppHandle) {
     // migrate_legacy_* return Some(was_enabled) when they removed an owned legacy
     // entry: Some(true) = entry was active, Some(false) = entry was disabled in place.
@@ -198,6 +266,7 @@ pub fn sync_from_config(app: &AppHandle) {
 
     if current == config_enabled {
         info!("Registered for autostart: {current} (in sync)");
+        finish_first_run(&get_config_path());
         return;
     }
 
@@ -215,7 +284,7 @@ pub fn sync_from_config(app: &AppHandle) {
     // writes the config file on a fresh install.  Checking the path here would
     // always return false on a new machine (file was just created), preventing
     // the initial autostart registration from ever running.
-    let is_first_run = *crate::is_first_run();
+    let is_first_run = first_run_pending(*crate::is_first_run(), &get_config_path());
 
     if apply_first_run_defaults(is_first_run, migration, entry_disabled_in_place(app)) {
         let manager = app.autolaunch();
@@ -225,20 +294,36 @@ pub fn sync_from_config(app: &AppHandle) {
             manager.disable()
         };
         if let Err(e) = result {
+            // The call itself failed: keep the marker so the next start retries.
             warn!("Failed to set autostart to {config_enabled} on first run: {e}");
             clear_cached();
             return;
         }
-        // Don't trust the call's Ok(()): it can silently do nothing.
-        match is_registered(app) {
+        // Don't trust Ok(()): the plugin can silently do nothing. A verified
+        // mismatch is retried once. An unreadable OS (macOS AppleScript) is
+        // treated as done so the marker cannot re-register a login item the
+        // user then removes.
+        let read_back_matches = match is_registered(app) {
             Ok(actual) if actual == config_enabled => {
-                info!("Registered for autostart: {config_enabled}")
+                info!("Registered for autostart: {config_enabled}");
+                Some(true)
             }
-            Ok(actual) => warn!("Autostart is still {actual} after requesting {config_enabled}"),
+            Ok(actual) => {
+                warn!("Autostart is still {actual} after requesting {config_enabled}");
+                Some(false)
+            }
             Err(e) => {
                 warn!("{e}");
                 clear_cached();
+                None
             }
+        };
+        let path = get_config_path();
+        if should_finish_first_run(true, read_back_matches, first_run_mismatch_retried(&path)) {
+            finish_first_run(&path);
+        } else if let Err(e) = fs::write(first_run_marker(&path), FIRST_RUN_MISMATCH_RETRY) {
+            warn!("Failed to record first-run mismatch retry: {e}");
+            finish_first_run(&path);
         }
     } else {
         // OS wins: persist its state so config stays honest.
@@ -246,9 +331,25 @@ pub fn sync_from_config(app: &AppHandle) {
             "OS autostart is {current} but config says {config_enabled}; \
              updating config to match OS (may have been changed outside the app)",
         );
+        finish_first_run(&get_config_path());
         if let Err(e) = persist_enabled(current) {
             warn!("Failed to persist OS autostart state to config: {e}");
         }
+    }
+}
+
+/// Repair an already-registered login entry without creating one.
+///
+/// A slow bind must not skip path refresh for a moved AppImage, but first-run
+/// registration and legacy migration still wait for a start that listened.
+/// Those retry on the next launch (pending marker / leftover legacy file).
+pub fn refresh_if_registered(app: &AppHandle) {
+    match is_registered(app) {
+        Ok(true) => {
+            refresh_registered_path(app);
+        }
+        Ok(false) => {}
+        Err(e) => warn!("Skipping autostart path refresh: {e}"),
     }
 }
 
@@ -797,8 +898,9 @@ fn is_dotted_autostart_enabled(trimmed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_first_run_defaults, is_entry_hidden, migrate_legacy_file_if_owned,
-        patch_autostart_enabled, persist_enabled_at, read_and_patch,
+        apply_first_run_defaults, finish_first_run, first_run_marker, first_run_mismatch_retried,
+        first_run_pending, is_entry_hidden, migrate_legacy_file_if_owned, patch_autostart_enabled,
+        persist_enabled_at, read_and_patch, should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
     };
     use std::fs;
 
@@ -1050,6 +1152,57 @@ auto_download = false
         ));
         fs::write(&path, contents).expect("write temp autostart entry");
         path
+    }
+
+    #[test]
+    fn first_run_stays_due_until_it_is_finished() {
+        let config = write_temp_entry("first-run-config.toml", "");
+        assert!(first_run_pending(true, &config));
+        assert!(!first_run_pending(false, &config));
+
+        // The first start wrote the config file and then failed.
+        fs::write(first_run_marker(&config), "").unwrap();
+        assert!(first_run_pending(false, &config));
+
+        finish_first_run(&config);
+        assert!(!first_run_pending(false, &config));
+        finish_first_run(&config); // nothing left to remove
+        fs::remove_file(&config).unwrap();
+    }
+
+    #[test]
+    fn first_run_marker_survives_os_errors_and_one_verified_mismatch() {
+        assert!(!should_finish_first_run(false, None, false));
+        assert!(!should_finish_first_run(false, Some(false), true));
+        assert!(should_finish_first_run(true, Some(true), false));
+        assert!(should_finish_first_run(true, None, false));
+        assert!(!should_finish_first_run(true, Some(false), false));
+        assert!(should_finish_first_run(true, Some(false), true));
+    }
+
+    #[test]
+    fn first_run_verified_mismatch_is_retried_once() {
+        let config = write_temp_entry("first-run-mismatch.toml", "");
+        fs::write(first_run_marker(&config), "").unwrap();
+        assert!(!first_run_mismatch_retried(&config));
+        assert!(!should_finish_first_run(
+            true,
+            Some(false),
+            first_run_mismatch_retried(&config)
+        ));
+
+        fs::write(first_run_marker(&config), FIRST_RUN_MISMATCH_RETRY).unwrap();
+        assert!(first_run_pending(false, &config));
+        assert!(first_run_mismatch_retried(&config));
+        assert!(should_finish_first_run(
+            true,
+            Some(false),
+            first_run_mismatch_retried(&config)
+        ));
+
+        finish_first_run(&config);
+        assert!(!first_run_pending(false, &config));
+        fs::remove_file(&config).unwrap();
     }
 
     #[test]
