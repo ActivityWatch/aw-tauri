@@ -1085,6 +1085,41 @@ fn start_module_thread(
     start_generic_module_thread(name, path, custom_args, server_port, tx);
 }
 
+/// Let a module reach the server on this computer although a proxy is set.
+///
+/// With `http_proxy` set, many HTTP libraries send requests for 127.0.0.1 to the proxy too, which
+/// can't answer them, so the module records nothing. Servers elsewhere still go through the proxy.
+fn bypass_proxy_for_local_server(command: &mut Command) {
+    if let Some(value) = no_proxy_with_local_hosts(|name| env::var(name).ok()) {
+        // Programs differ in which spelling they read first. Windows treats both as one.
+        command.env("NO_PROXY", &value);
+        #[cfg(not(windows))]
+        command.env("no_proxy", &value);
+    }
+}
+
+/// The user's own `NO_PROXY` entries plus this computer, or `None` if nothing needs to change.
+fn no_proxy_with_local_hosts(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // Without a proxy variable, leave the environment alone: on Windows and macOS, NO_PROXY alone
+    // makes Python ignore the proxy from the system settings.
+    let proxy_is_set = ["http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .flat_map(|name| [name.to_string(), name.to_uppercase()])
+        .any(|name| var(&name).is_some_and(|value| !value.is_empty()));
+    if !proxy_is_set {
+        return None;
+    }
+    let own = ["NO_PROXY", "no_proxy"].map(|name| var(name).unwrap_or_default());
+    let mut hosts: Vec<&str> = Vec::new();
+    let entries = own.iter().flat_map(|value| value.split(',')).map(str::trim);
+    for host in entries.chain(["127.0.0.1", "localhost", "::1"]) {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    (!hosts.contains(&"*")).then(|| hosts.join(","))
+}
+
 fn start_generic_module_thread(
     name: String,
     path: PathBuf,
@@ -1105,6 +1140,7 @@ fn start_generic_module_thread(
 
         // Start the child process
         let mut command = Command::new(&path);
+        bypass_proxy_for_local_server(&mut command);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
@@ -1222,6 +1258,7 @@ fn start_notify_module_thread(
 
         // Start the child process with --output-only flag
         let mut command = Command::new(&path);
+        bypass_proxy_for_local_server(&mut command);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
@@ -1721,6 +1758,43 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_proxy(vars: &[(&str, &str)]) -> Option<String> {
+        no_proxy_with_local_hosts(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn modules_reach_the_local_server_when_a_proxy_is_set() {
+        let proxy = "http://proxy.example:3128";
+        for name in ["http_proxy", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                no_proxy(&[(name, proxy)]).as_deref(),
+                Some("127.0.0.1,localhost,::1"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "localhost, .corp.example")
+            ])
+            .as_deref(),
+            Some("localhost,.corp.example,127.0.0.1,::1"),
+            "the user's own entries stay"
+        );
+        for unchanged in [
+            &[][..],
+            &[("http_proxy", "")],
+            &[("NO_PROXY", "a")],
+            &[("http_proxy", proxy), ("no_proxy", "*")],
+        ] {
+            assert_eq!(no_proxy(unchanged), None, "{unchanged:?}");
+        }
+    }
 
     #[test]
     fn literal_backslash_split_keeps_windows_paths() {
