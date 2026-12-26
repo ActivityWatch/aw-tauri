@@ -31,6 +31,7 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod server_error;
 mod toast_identity;
 mod update_channel;
 mod updater_ui;
@@ -1275,9 +1276,19 @@ fn run_daemon() {
         .port
         .unwrap_or(if testing { 5666 } else { config.port });
 
-    if !is_port_available(port).expect("Failed to check port availability") {
-        eprintln!("Error: port {} is already in use", port);
-        std::process::exit(1);
+    match is_port_available(port) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("{}", server_error::StartupError::port_conflict(port));
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                server_error::StartupError::from_port_check(port, &error)
+            );
+            std::process::exit(1);
+        }
     }
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
@@ -1379,26 +1390,44 @@ fn run_daemon() {
     }
 }
 
+/// Show why startup failed in a dialog, and exit once it is dismissed.
+///
+/// Not a notification: somebody who just started the app must see the reason, and
+/// a notification can be missed or switched off.
+fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+    error!("{failure}");
+    let app = app.clone();
+    app.clone()
+        .dialog()
+        .message(dialog_text(failure.to_string()))
+        .kind(MessageDialogKind::Error)
+        .title("ActivityWatch could not start")
+        .show(move |_| app.exit(1));
+}
+
 /// Prepare the aw-server state, config, and dashboard URL.
 /// Shared by mini mode and the Tauri GUI mode.
 pub(crate) fn prepare_aw_server(
     user_config: &UserConfig,
     cli_args: &CliArgs,
-) -> Result<(Url, ServerState, AWConfig, String), String> {
+) -> Result<(Url, ServerState, AWConfig, String), server_error::StartupError> {
     let testing = cli_args.testing;
-    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
 
     // Port priority: CLI flag > testing default (5666) > config file
     let port = cli_args
         .port
         .unwrap_or(if testing { 5666 } else { user_config.port });
-    aw_config.port = port;
 
     // Check port availability before opening the datastore — opening the SQLite
     // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
-    if !is_port_available(port).map_err(|e| format!("Failed to check port availability: {e}"))? {
-        return Err(format!("Port {} is already in use", port));
+    if !is_port_available(port)
+        .map_err(|e| server_error::StartupError::from_port_check(port, &e))?
+    {
+        return Err(server_error::StartupError::port_conflict(port));
     }
+
+    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
+    aw_config.port = port;
 
     let db_path = aw_server::dirs::db_path(&cli_args.profile)
         .map_err(|_| "Failed to get db path".to_string())?
@@ -1416,7 +1445,9 @@ pub(crate) fn prepare_aw_server(
             info!("Using webui path: {}", path_str);
             Some(asset_path)
         } else {
-            return Err("Path set via env var AW_WEBUI_DIR does not exist".to_string());
+            return Err("Path set via env var AW_WEBUI_DIR does not exist"
+                .to_string()
+                .into());
         }
     } else {
         info!("Using bundled assets");
@@ -1792,14 +1823,9 @@ pub fn run() {
                     match prepare_aw_server(user_config, cli_args) {
                         Ok(server) => server,
                         Err(message) => {
-                            // Show the error and exit once it's dismissed. Panicking here, as
-                            // before, killed the process before the dialog ever appeared.
-                            error!("{message}");
-                            app.dialog()
-                                .message(dialog_text(message))
-                                .kind(MessageDialogKind::Error)
-                                .title("Error")
-                                .show(|_| std::process::exit(1));
+                            // Exit only once the dialog is dismissed. Panicking here killed
+                            // the process before the dialog ever appeared.
+                            show_server_error(app.handle(), message);
                             return Ok(());
                         }
                     };
@@ -1929,25 +1955,33 @@ pub fn run() {
                 let server_app = app.handle().clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let exit_code = match rocket_handle.await {
+                    let failure = match rocket_handle.await {
                         Ok(Ok(_)) => {
                             info!("Server shut down, exiting");
-                            0
+                            None
                         }
                         Ok(Err(e)) => {
                             error!("Server exited with error: {e:?}");
-                            1
+                            Some(server_error::StartupError::from_launch(server_port, &e))
                         }
                         Err(join_err) => {
                             error!("Rocket task panicked: {join_err:?}");
-                            1
+                            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
                         }
                     };
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    server_app.exit(exit_code);
+                    if let Some(failure) = failure {
+                        if failure.is_port_conflict() {
+                            show_server_error(&server_app, failure);
+                        } else {
+                            server_app.exit(1);
+                        }
+                    } else {
+                        server_app.exit(0);
+                    }
                 });
 
                 let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)
@@ -2369,6 +2403,21 @@ mod tests {
             .collect();
         assert!(parse_config_bytes(&utf16).is_err());
         assert!(parse_config_bytes(b"port = 5600\n\xff").is_err());
+    }
+
+    #[test]
+    fn occupied_port_explains_how_to_recover() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let args = crate::CliArgs {
+            port: Some(listener.local_addr().unwrap().port()),
+            profile: format!("port-conflict-test-{}", std::process::id()),
+            ..crate::CliArgs::default()
+        };
+        let error = match crate::prepare_aw_server(&UserConfig::default(), &args) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("occupied port was accepted"),
+        };
+        assert!(error.contains("Quit"), "no recovery advice: {error}");
     }
 
     #[test]
