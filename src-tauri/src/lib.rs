@@ -1800,9 +1800,9 @@ pub fn run() {
                     } else if event.id().0 == "config_folder" {
                         let config_path = get_config_path();
                         let config_dir = config_path.parent().unwrap_or(&config_path);
-                        app.opener()
-                            .reveal_item_in_dir(config_dir)
-                            .expect("Failed to open config folder");
+                        if let Err(e) = app.opener().reveal_item_in_dir(config_dir) {
+                            warn!("Failed to open config folder: {e}");
+                        }
                     } else if event.id().0 == "log_folder" {
                         match logging::get_log_path() {
                             Ok(log_path) => {
