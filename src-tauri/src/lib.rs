@@ -36,6 +36,7 @@ mod update_channel;
 mod updater_ui;
 mod webkit_env;
 
+pub use autostart_entry::drop_foreign_appimage_env;
 pub use profile::{export_profile, is_testing, resolve_profile, DEFAULT_PROFILE, TESTING_PROFILE};
 pub use webkit_env::apply as apply_webkit_env_workarounds;
 
