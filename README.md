@@ -144,6 +144,11 @@ Logs are written to:
 | macOS    | `~/Library/Logs/activitywatch/aw-tauri/aw-tauri.log` |
 | Windows  | `%LOCALAPPDATA%\activitywatch\Logs\aw-tauri\aw-tauri.log` |
 
+aw-tauri runs aw-server-rust in-process, so the server's log (imports, database
+migrations, rejected requests) is `aw-server-rust.log` in the same folder, not a
+separate `aw-server-rust` log folder as under aw-qt. **Open log folder** in the
+tray shows both files.
+
 Log rotation happens automatically at 32 MB, keeping the 5 most recent rotated logs.
 
 **Environment variables:**
