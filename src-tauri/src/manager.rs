@@ -1117,7 +1117,11 @@ fn no_proxy_with_local_hosts(var: impl Fn(&str) -> Option<String>) -> Option<Str
             hosts.push(host);
         }
     }
-    (!hosts.contains(&"*")).then(|| hosts.join(","))
+    // "*" (no proxy at all) in one spelling wins over a list in the other.
+    if hosts.contains(&"*") {
+        return Some("*".to_string());
+    }
+    Some(hosts.join(","))
 }
 
 fn start_generic_module_thread(
@@ -1786,12 +1790,17 @@ mod tests {
             Some("localhost,.corp.example,127.0.0.1,::1"),
             "the user's own entries stay"
         );
-        for unchanged in [
-            &[][..],
-            &[("http_proxy", "")],
-            &[("NO_PROXY", "a")],
-            &[("http_proxy", proxy), ("no_proxy", "*")],
-        ] {
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "*"),
+                ("no_proxy", ".corp.example")
+            ])
+            .as_deref(),
+            Some("*"),
+            "no proxy at all, in both spellings"
+        );
+        for unchanged in [&[][..], &[("http_proxy", "")], &[("NO_PROXY", "a")]] {
             assert_eq!(no_proxy(unchanged), None, "{unchanged:?}");
         }
     }
