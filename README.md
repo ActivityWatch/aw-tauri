@@ -304,6 +304,10 @@ If another application owns the server port, aw-tauri shows a dialog that says s
 
 If this happens at login, disable one of the two ActivityWatch startup entries. aw-tauri does not change aw-qt's startup settings.
 
+### Port reserved by Windows
+
+Hyper-V, WSL and WinNAT can reserve a range of ports that includes 5600, and then no program may use it. aw-tauri starts on the first free port of 5611, 15600, 25600, 35600 and 45600 instead, tells you which one, and passes it to the modules it starts. The choice is kept in `port-fallback` in the config folder, so later starts use the same port; delete that file to go back to the configured port. A port given with `--port` is never replaced. Other clients, such as the browser extension, need the new port too.
+
 ### Modules not discovered
 
 Check that your watcher binaries are in one of the [discovery paths](#module-discovery-paths) or add a custom path to `discovery_paths` in your config. On Unix, ensure the binaries have execute permission.
