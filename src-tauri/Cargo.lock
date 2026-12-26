@@ -356,7 +356,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "aw-client-rust"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -378,7 +378,7 @@ dependencies = [
 [[package]]
 name = "aw-datastore"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -396,7 +396,7 @@ dependencies = [
 [[package]]
 name = "aw-models"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "chrono",
  "log",
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "aw-query"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "aw-datastore",
  "aw-models",
@@ -424,7 +424,7 @@ dependencies = [
 [[package]]
 name = "aw-server"
 version = "0.14.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "android_logger",
  "aw-client-rust",
@@ -514,7 +514,7 @@ dependencies = [
 [[package]]
 name = "aw-transform"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#a29eb58129bd2b2fe15aa66865cb675b819a1e2c"
+source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#fca74bc04b0768089ce090f10833ae3f04275315"
 dependencies = [
  "aw-models",
  "chrono",
@@ -7631,7 +7631,7 @@ checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 3.0.10",
  "zbus_utils",
 ]
 
@@ -7655,7 +7655,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.5",
+ "syn 3.0.10",
  "winnow 1.0.4",
 ]
 

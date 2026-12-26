@@ -1,3 +1,4 @@
+use aw_datastore::{LegacyImportProgress, LegacyImportProgressCallback};
 use aw_server::{
     config::AWConfig,
     endpoints::{build_rocket, ServerState},
@@ -25,6 +26,7 @@ mod autostart_entry;
 mod config_edit;
 mod dirs;
 mod downloads;
+mod import_progress;
 mod logging;
 mod manager;
 mod mini;
@@ -274,14 +276,22 @@ fn init_tray_id(id: TrayIconId) {
     TRAY_ID
         .set(TrayIdWrapper(id))
         .expect("failed to set TRAY_ID");
-    let (lock, _cvar) = &*TRAY_CONDVAR;
+    let (lock, cvar) = &*TRAY_CONDVAR;
     let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
     *initialized = true;
+    cvar.notify_all();
 }
 
 pub(crate) fn get_tray_id() -> &'static TrayIconId {
+    wait_for_tray_id(|| {})
+}
+
+// `on_locked` runs while the lock is held, before the wait: the test uses it to know the
+// waiter is parked.
+fn wait_for_tray_id(on_locked: impl FnOnce()) -> &'static TrayIconId {
     let (lock, cvar) = &*TRAY_CONDVAR;
     let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
+    on_locked();
     while !*initialized {
         initialized = cvar.wait(initialized).expect("Failed to wait for TRAY_ID");
     }
@@ -433,11 +443,39 @@ fn may_finish_legacy_import(profile: &str, testing: bool) -> bool {
     profile::is_default(profile) && !testing
 }
 
+/// Open the database for the server. This finishes an interrupted import if
+/// [`may_finish_legacy_import`] allows it, and returns once that is done.
+fn open_server_datastore(
+    db_path: &str,
+    profile: &str,
+    testing: bool,
+    on_progress: LegacyImportProgressCallback,
+) -> aw_datastore::Datastore {
+    let ds = aw_datastore::Datastore::new_with_legacy_import_opts(
+        db_path.to_string(),
+        aw_datastore::LegacyImportOptions {
+            enabled: may_finish_legacy_import(profile, testing),
+            on_progress: Some(on_progress),
+            ..Default::default()
+        },
+    );
+    // The import runs in the worker before it serves requests; wait for it.
+    if let Err(e) = ds.get_buckets() {
+        warn!("Could not read buckets after opening the database: {e:?}");
+    }
+    ds
+}
+
 /// Run python aw-server's database import if [`legacy_import_mode`] says so.
 /// Must run after `aw_server::dirs::db_path` (which does the v0.14.0
 /// migration) and before anything else opens `db_path`: the unforced import
 /// only happens when the file is created. At most once per process.
-pub(crate) fn legacy_import_if_needed(db_path: &str, profile: &str, testing: bool) {
+pub(crate) fn legacy_import_if_needed(
+    db_path: &str,
+    profile: &str,
+    testing: bool,
+    on_progress: LegacyImportProgressCallback,
+) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(force) = legacy_import_mode(
         profile,
@@ -463,6 +501,7 @@ pub(crate) fn legacy_import_if_needed(db_path: &str, profile: &str, testing: boo
         aw_datastore::LegacyImportOptions {
             enabled: true,
             force,
+            on_progress: Some(on_progress),
             ..Default::default()
         },
     );
@@ -1316,11 +1355,9 @@ fn run_daemon() {
             std::process::exit(1);
         }
     };
-    legacy_import_if_needed(&db_path, &cli_args.profile, testing);
-    let datastore = aw_datastore::Datastore::new(
-        db_path,
-        may_finish_legacy_import(&cli_args.profile, testing),
-    );
+    let on_progress = import_progress::logged(|_| {});
+    legacy_import_if_needed(&db_path, &cli_args.profile, testing, on_progress.clone());
+    let datastore = open_server_datastore(&db_path, &cli_args.profile, testing, on_progress);
     let daemon_notify_enabled = read_notify_enabled(&datastore);
     // The tray leaves out its support item once the user says they already support us.
     manager::set_supporter(read_supporter(&datastore));
@@ -1403,7 +1440,7 @@ fn run_daemon() {
 ///
 /// Not a notification: somebody who just started the app must see the reason, and
 /// a notification can be missed or switched off.
-fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+pub(crate) fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
     error!("{failure}");
     let app = app.clone();
     app.clone()
@@ -1414,12 +1451,18 @@ fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
         .show(move |_| app.exit(1));
 }
 
+/// Dashboard URL, server state, server config and database path.
+pub(crate) type PreparedServer = (Url, ServerState, AWConfig, String);
+
 /// Prepare the aw-server state, config, and dashboard URL.
 /// Shared by mini mode and the Tauri GUI mode.
+/// Blocks while a python aw-server database is imported, which can take
+/// minutes; `on_progress` hears about it from another thread.
 pub(crate) fn prepare_aw_server(
     user_config: &UserConfig,
     cli_args: &CliArgs,
-) -> Result<(Url, ServerState, AWConfig, String), server_error::StartupError> {
+    on_progress: impl Fn(LegacyImportProgress) + Send + Sync + 'static,
+) -> Result<PreparedServer, server_error::StartupError> {
     let testing = cli_args.testing;
 
     // Port priority: CLI flag > testing default (5666) > config file
@@ -1443,7 +1486,8 @@ pub(crate) fn prepare_aw_server(
         .to_str()
         .ok_or_else(|| "Database path is not valid UTF-8".to_string())?
         .to_string();
-    legacy_import_if_needed(&db_path, &cli_args.profile, testing);
+    let on_progress = import_progress::logged(on_progress);
+    legacy_import_if_needed(&db_path, &cli_args.profile, testing, on_progress.clone());
     let device_id = aw_server::device_id::get_device_id();
 
     let webui_var = std::env::var("AW_WEBUI_DIR");
@@ -1464,10 +1508,7 @@ pub(crate) fn prepare_aw_server(
     };
 
     let server_state = ServerState::new(
-        aw_datastore::Datastore::new(
-            db_path.clone(),
-            may_finish_legacy_import(&cli_args.profile, testing),
-        ),
+        open_server_datastore(&db_path, &cli_args.profile, testing, on_progress),
         aw_server::endpoints::AssetResolver::new(asset_path_opt),
         device_id,
     );
@@ -1873,24 +1914,19 @@ pub fn run() {
                 .body(updater_ui::PROGRESS_HTML.as_bytes().to_vec())
                 .unwrap()
         })
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            {
-                //TODO: Some of this setup could run concurrently. Could slash a few 100ms in startup?
-                init_app_handle(app.handle().clone());
-                let user_config = get_config();
+            //TODO: Some of this setup could run concurrently. Could slash a few 100ms in startup?
+            init_app_handle(app.handle().clone());
+            let user_config = get_config();
 
-                let (dashboard_url, server_state, aw_config, _) =
-                    match prepare_aw_server(user_config, cli_args) {
-                        Ok(server) => server,
-                        Err(message) => {
-                            // Exit only once the dialog is dismissed. Panicking here killed
-                            // the process before the dialog ever appeared.
-                            show_server_error(app.handle(), message);
-                            return Ok(());
-                        }
-                    };
+            // Tells the update check below that startup is complete.
+            let (started_tx, mut started_rx) = tauri::async_runtime::channel(1);
+            // Everything that needs the server's database. Runs right here in a normal
+            // launch, or on another thread after an import (see `import_progress`).
+            let start = move |app: &AppHandle, prepared: PreparedServer| {
+                let (dashboard_url, server_state, aw_config, _) = prepared;
                 // Keep a handle to the server worker for startup and tray settings.
                 // A missing key / invalid JSON / any error → false so
                 // aw-notify never autostarts unless the user explicitly enables it.
@@ -1913,9 +1949,9 @@ pub fn run() {
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
                 match wait_for_listening(&bound_rx, Duration::from_secs(30)) {
-                    ListenWait::Listening => autostart::sync_from_config(app.handle()),
+                    ListenWait::Listening => autostart::sync_from_config(app),
                     ListenWait::Failed => {}
-                    ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
+                    ListenWait::TimedOut => autostart::refresh_if_registered(app),
                 }
                 // Create main window programmatically to attach initialization script.
                 // The script intercepts clicks on external links and opens them in the system
@@ -2027,7 +2063,7 @@ pub fn run() {
                 // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
                 // Nothing else would end the app then, so stop the modules and exit with it.
                 let server_manager_state = manager_state.clone();
-                let server_app = app.handle().clone();
+                let server_app = app.clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
                     let failure = match rocket_handle.await {
@@ -2063,7 +2099,7 @@ pub fn run() {
                     .expect("Failed to create open menu item");
                 let quit = MenuItem::with_id(app, "quit", "Quit ActivityWatch", true, None::<&str>)
                     .expect("Failed to create quit menu item");
-                let autostart_item = autostart::build_menu_item(app.handle());
+                let autostart_item = autostart::build_menu_item(app);
 
                 // Placeholder tray menu, replaced by manager::build_tray_menu once
                 // modules are discovered. Kept in sync with it so the toggle is
@@ -2092,7 +2128,10 @@ pub fn run() {
                     .menu(&menu)
                     .show_menu_on_left_click(true)
                     .tooltip(profile::tray_tooltip(&cli_args.profile));
-                let tray = tray_builder.build(app).expect("Failed to create tray");
+                let tray = match import_progress::take_over_tray(app, &menu) {
+                    Some(tray) => tray,
+                    None => tray_builder.build(app).expect("Failed to create tray"),
+                };
 
                 init_tray_id(tray.id().clone());
                 app.on_menu_event(move |app, event| {
@@ -2157,14 +2196,20 @@ pub fn run() {
                         window.show().expect("Failed to show main window");
                     }
                 }
-            }
 
-            handle_first_run();
-            listen_for_lockfile();
+                handle_first_run();
+                listen_for_lockfile();
+                let _ = started_tx.try_send(());
+            };
+            import_progress::prepare_then_start(app.handle(), user_config, cli_args, start);
 
             // Check for updates in the background
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                // Not during an import: installing an update restarts the app.
+                if started_rx.recv().await.is_none() {
+                    return;
+                }
                 if updates_disabled_via_env() {
                     info!("Update check disabled via AW_DISABLE_AUTO_UPDATE");
                     return;
@@ -2492,7 +2537,7 @@ mod tests {
             profile: format!("port-conflict-test-{}", std::process::id()),
             ..crate::CliArgs::default()
         };
-        let error = match crate::prepare_aw_server(&UserConfig::default(), &args) {
+        let error = match crate::prepare_aw_server(&UserConfig::default(), &args, |_| {}) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("occupied port was accepted"),
         };
@@ -3118,14 +3163,34 @@ mod legacy_import_tests {
         assert!(!may_finish_legacy_import("research", false));
     }
 
+    /// After an import the manager can ask for the tray before it exists.
+    #[test]
+    fn setting_the_tray_id_wakes_a_thread_that_waits_for_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let id = super::wait_for_tray_id(|| locked_tx.send(()).unwrap()).clone();
+            tx.send(id)
+        });
+        // The waiter holds the lock until `cvar.wait` releases it, so once we get the lock
+        // the waiter is parked and only a notify can wake it.
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(super::TRAY_CONDVAR.0.lock().unwrap());
+        super::init_tray_id(tauri::tray::TrayIconId::new("test"));
+        let id = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(id.expect("still waiting for the tray").0, "test");
+    }
+
     #[test]
     fn legacy_import_skips_named_profiles_and_testing() {
         let dir = std::env::temp_dir().join(format!("aw-tauri-legacy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("sqlite.db");
         let db = db.to_str().unwrap();
-        legacy_import_if_needed(db, "research", false);
-        legacy_import_if_needed(db, "default", true);
+        legacy_import_if_needed(db, "research", false, std::sync::Arc::new(|_| {}));
+        legacy_import_if_needed(db, "default", true, std::sync::Arc::new(|_| {}));
         assert!(
             !std::path::Path::new(db).exists(),
             "must not create (and so import into) a non-default profile's DB"
