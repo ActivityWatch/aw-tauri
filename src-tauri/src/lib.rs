@@ -282,8 +282,15 @@ fn init_tray_id(id: TrayIconId) {
 }
 
 pub(crate) fn get_tray_id() -> &'static TrayIconId {
+    wait_for_tray_id(|| {})
+}
+
+// `on_locked` runs while the lock is held, before the wait: the test uses it to know the
+// waiter is parked.
+fn wait_for_tray_id(on_locked: impl FnOnce()) -> &'static TrayIconId {
     let (lock, cvar) = &*TRAY_CONDVAR;
     let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
+    on_locked();
     while !*initialized {
         initialized = cvar.wait(initialized).expect("Failed to wait for TRAY_ID");
     }
@@ -2934,9 +2941,17 @@ mod legacy_import_tests {
     #[test]
     fn setting_the_tray_id_wakes_a_thread_that_waits_for_it() {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(super::get_tray_id().clone()));
-        // Let the thread get to the wait.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let id = super::wait_for_tray_id(|| locked_tx.send(()).unwrap()).clone();
+            tx.send(id)
+        });
+        // The waiter holds the lock until `cvar.wait` releases it, so once we get the lock
+        // the waiter is parked and only a notify can wake it.
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(super::TRAY_CONDVAR.0.lock().unwrap());
         super::init_tray_id(tauri::tray::TrayIconId::new("test"));
         let id = rx.recv_timeout(std::time::Duration::from_secs(5));
         assert_eq!(id.expect("still waiting for the tray").0, "test");
