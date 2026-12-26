@@ -963,6 +963,7 @@ fn handle(
         }
 
         let event_tx_for_restart = event_tx.clone();
+        let mut recovered = None;
         let snapshot = {
             let mut state_guard = state.lock().expect("Failed to acquire manager_state lock");
             match msg {
@@ -974,8 +975,7 @@ fn handle(
                         .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
                     state_guard.started_module(&name, pid, args);
                     if was_recovery {
-                        // Module came back after a crash — update the open alert window in place.
-                        show_module_recovered(&event_tx, &name);
+                        recovered = Some(name);
                     }
                 }
                 ModuleMessage::Stopped { name, pid, output } => {
@@ -1093,6 +1093,12 @@ fn handle(
                 None
             }
         };
+        if let Some(name) = recovered {
+            // Module came back after a crash: update the open alert window in place, after the
+            // manager lock is released. Another module's alert may hold the alert lock while its
+            // window waits on the UI thread, which may be waiting for the manager lock (Quit).
+            show_module_recovered(&event_tx, &name);
+        }
         if let Some(snapshot) = snapshot {
             update_tray_menu(snapshot, &event_tx);
         }
