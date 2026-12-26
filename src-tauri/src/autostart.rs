@@ -51,6 +51,9 @@ pub fn is_registered(app: &AppHandle) -> Result<bool, String> {
         .autolaunch()
         .is_enabled()
         .map_err(|e| format!("Failed to read autostart state: {e}"))?;
+    // The plugin only checks that the Linux entry exists. A startup manager
+    // disables it in place (`Hidden=true`), and nothing starts at login then.
+    let registered = registered && !entry_disabled_in_place(app);
     set_cached(registered);
     Ok(registered)
 }
@@ -283,7 +286,7 @@ pub fn sync_from_config(app: &AppHandle) {
     // the initial autostart registration from ever running.
     let is_first_run = first_run_pending(*crate::is_first_run(), &get_config_path());
 
-    if apply_first_run_defaults(is_first_run, migration) {
+    if apply_first_run_defaults(is_first_run, migration, entry_disabled_in_place(app)) {
         let manager = app.autolaunch();
         let result = if config_enabled {
             manager.enable()
@@ -478,8 +481,14 @@ fn legacy_macos_launch_agent_path() -> Option<std::path::PathBuf> {
     })
 }
 
-fn apply_first_run_defaults(first_run: bool, migration: Option<bool>) -> bool {
-    first_run && migration.is_none()
+/// An entry the user disabled in place (e.g. GNOME Startup Applications) is
+/// intent too: a reset config must not re-enable it.
+fn apply_first_run_defaults(
+    first_run: bool,
+    migration: Option<bool>,
+    entry_disabled_in_place: bool,
+) -> bool {
+    first_run && migration.is_none() && !entry_disabled_in_place
 }
 
 /// Match and verify the replacement state before removing the old entry.
@@ -512,6 +521,31 @@ fn migrate_legacy_file_if_owned(
         fs::remove_file(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))
     })
     .map(Some)
+}
+
+/// Whether this profile's autostart entry exists but a startup manager has
+/// disabled it in place. Always `false` off Linux.
+fn entry_disabled_in_place(app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        dirs::home_dir()
+            .is_some_and(|home| linux_entry_hidden_in(&home, &autostart_entry_name(app)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// Whether the XDG autostart entry of `app_name` below `home` exists and is
+/// disabled in place. An unreadable entry counts as not hidden.
+#[cfg(target_os = "linux")]
+fn linux_entry_hidden_in(home: &Path, app_name: &str) -> bool {
+    let path = home
+        .join(".config/autostart")
+        .join(format!("{app_name}.desktop"));
+    fs::read_to_string(path).is_ok_and(|contents| is_entry_hidden(&contents))
 }
 
 /// Returns `true` when the file contents indicate the entry has been disabled
@@ -1211,9 +1245,19 @@ auto_download = false
         let _ = fs::remove_file(&path);
         assert_eq!(migration, Some(false));
         assert!(
-            !apply_first_run_defaults(true, migration),
+            !apply_first_run_defaults(true, migration, false),
             "disabled legacy intent must beat the first-run enabled default"
         );
+    }
+
+    #[test]
+    fn first_run_defaults_do_not_re_enable_an_entry_disabled_in_place() {
+        // ActivityWatch/aw-tauri#384 review: config reset + Hidden=true entry.
+        // `is_registered` reports false there, so sync_from_config reaches the
+        // first-run branch with config_enabled = true and no migration.
+        assert!(apply_first_run_defaults(true, None, false));
+        assert!(!apply_first_run_defaults(true, None, true));
+        assert!(!apply_first_run_defaults(false, None, false));
     }
 
     #[test]
@@ -1269,6 +1313,33 @@ auto_download = false
             "owned disabled entry should be removed and report was_enabled=false"
         );
         assert!(!path.exists(), "disabled leftover should still be deleted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_entry_hidden_in_reads_the_named_entry() {
+        let home = std::env::temp_dir().join(format!("awt-hidden-375-{}", std::process::id()));
+        let dir = home.join(".config/autostart");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aw-tauri.desktop");
+
+        // Missing entry: not hidden (the plugin reports it unregistered anyway).
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri"));
+
+        fs::write(&file, "[Desktop Entry]\nExec=/usr/bin/aw-tauri\n").unwrap();
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri"));
+
+        // ActivityWatch/aw-tauri#375: a startup manager disabled it in place.
+        fs::write(
+            &file,
+            "[Desktop Entry]\nExec=/usr/bin/aw-tauri\nHidden=true\n",
+        )
+        .unwrap();
+        assert!(super::linux_entry_hidden_in(&home, "aw-tauri"));
+        // Another profile's entry is not consulted.
+        assert!(!super::linux_entry_hidden_in(&home, "aw-tauri-work"));
+
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

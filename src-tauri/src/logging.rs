@@ -7,6 +7,33 @@ use std::path::{Path, PathBuf};
 const MAX_LOG_SIZE: u64 = 32 * 1024 * 1024; // 32MB
 const MAX_ROTATED_LOGS: usize = 5; // Keep last 5 rotated logs
 
+/// Log file for the embedded aw-server-rust, next to `aw-tauri.log`.
+const SERVER_LOG_NAME: &str = "aw-server-rust.log";
+
+/// Log targets of the embedded aw-server-rust. aw-qt runs the server as its own process, which
+/// writes its own log; aw-tauri runs it in-process, so its records need routing to a file of their
+/// own (ActivityWatch/activitywatch#1610). Rocket's indented targets are module-qualified too
+/// (for example `rocket::server::_` and `rocket::launch::_`).
+const SERVER_CRATES: &[&str] = &[
+    "aw_server",
+    "aw_datastore",
+    "aw_query",
+    "aw_transform",
+    "aw_models",
+];
+const SERVER_EXTRA_TARGETS: &[&str] = &["rocket", "rocket_cors"];
+
+fn is_server_target(target: &str) -> bool {
+    SERVER_CRATES
+        .iter()
+        .chain(SERVER_EXTRA_TARGETS)
+        .any(|name| {
+            target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+}
+
 /// Rotate log file if it exceeds MAX_LOG_SIZE
 pub fn rotate_log_if_needed() -> Result<(), std::io::Error> {
     rotate_if_larger_than(&get_log_path()?, MAX_LOG_SIZE)
@@ -48,18 +75,23 @@ fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::
     Ok(())
 }
 
-/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS
+/// Only names produced by `rotate_if_larger_than` (`<log_name>.<%Y-%m-%d_%H-%M-%S>.log`)
+/// count as rotated logs, so files a user saves next to them are never deleted.
+fn is_rotated_log_name(file_name: &str, log_name: &str) -> bool {
+    file_name
+        .strip_prefix(log_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|stamp| {
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").is_ok()
+        })
+}
+
+/// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS.
 fn cleanup_old_logs(log_dir: &std::path::Path, log_name: &str) -> Result<(), std::io::Error> {
     let mut rotated_logs: Vec<_> = fs::read_dir(log_dir)?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("{}.", log_name))
-                && entry.file_name().to_string_lossy().ends_with(".log")
-                && entry.file_name().to_string_lossy() != format!("{}.log", log_name)
-        })
+        .filter(|entry| is_rotated_log_name(&entry.file_name().to_string_lossy(), log_name))
         .collect();
 
     // Sort by modification time (newest first)
@@ -108,16 +140,51 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
         ))
     });
     // Configure output to file
+    let server_log_path = log_dir.join(SERVER_LOG_NAME);
     let file: Box<dyn Write + Send> = Box::new(RotatingFile::open(log_path, MAX_LOG_SIZE)?);
+    // If the server log can't be opened, its records stay in aw-tauri.log rather than being lost.
+    let server_file = match RotatingFile::open(server_log_path, MAX_LOG_SIZE) {
+        Ok(server_file) => Some(Box::new(server_file) as Box<dyn Write + Send>),
+        Err(e) => {
+            eprintln!("Unable to open {SERVER_LOG_NAME}, logging the server to aw-tauri.log: {e}");
+            None
+        }
+    };
 
     // Build the final dispatcher
     // Sanitize before the timestamp/level formatter, rather than replacing that formatter.
     with_levels(fern::Dispatch::new(), aw_debug, aw_trace)
-        .chain(base_config.chain(fern::Dispatch::new().level(LevelFilter::Info).chain(file)))
+        .chain(base_config.chain(file_output(file.into(), server_file.map(Into::into))))
         .apply()?;
 
     log::info!("Logging initialized");
     Ok(())
+}
+
+/// The log files: capped at Info, with embedded-server records split off when `server` is given.
+fn file_output(app: fern::Output, server: Option<fern::Output>) -> fern::Dispatch {
+    fern::Dispatch::new()
+        .level(LevelFilter::Info)
+        .chain(split_server_output(app, server))
+}
+
+/// Send embedded-server records to `server`, everything else to `app`. Without a server output,
+/// everything goes to `app`.
+fn split_server_output(app: fern::Output, server: Option<fern::Output>) -> fern::Dispatch {
+    match server {
+        Some(server) => fern::Dispatch::new()
+            .chain(
+                fern::Dispatch::new()
+                    .filter(|meta| !is_server_target(meta.target()))
+                    .chain(app),
+            )
+            .chain(
+                fern::Dispatch::new()
+                    .filter(|meta| is_server_target(meta.target()))
+                    .chain(server),
+            ),
+        None => fern::Dispatch::new().chain(app),
+    }
 }
 
 /// Level filters: our own code at the configured level, other crates quieter.
@@ -137,11 +204,19 @@ fn with_levels(dispatch: fern::Dispatch, aw_debug: bool, aw_trace: bool) -> fern
         LevelFilter::Error
     };
 
-    dispatch
+    let dispatch = dispatch
         .level(module_logging_level) // Default level based on environment variables
         // Set specific log levels for modules - only show our own code
         .level_for("aw_tauri", LevelFilter::Debug)
-        .level_for("aw_tauri_lib", logging_level)
+        .level_for("aw_tauri_lib", logging_level);
+    // The embedded server logs at Info, like aw-server-rust run on its own, so its warnings
+    // (failed imports, rejected events) reach its log instead of being dropped. Info, not
+    // `logging_level`: `file_output` caps the files at Info, so Debug would never reach them.
+    SERVER_CRATES
+        .iter()
+        .fold(dispatch, |dispatch, krate| {
+            dispatch.level_for(*krate, LevelFilter::Info)
+        })
         // Rocket logs every request line, query included, at Info. The dashboard is first loaded
         // with `?token=<api key>`, so cap Rocket at Warn without raising the normal Error level (#340).
         .level_for("rocket", module_logging_level.min(LevelFilter::Warn))
@@ -316,9 +391,126 @@ mod tests {
     }
 
     #[test]
+    fn server_targets_match_whole_crate_names() {
+        for target in [
+            "aw_server",
+            "aw_server::endpoints::import",
+            "aw_datastore::worker",
+            "aw_query::functions",
+            "rocket::server::_",
+            "rocket::launch::_",
+        ] {
+            assert!(is_server_target(target), "{target}");
+        }
+        for target in [
+            "aw_tauri_lib",
+            "aw_tauri",
+            "aw_serverx",
+            "aw_server_extra::x",
+            "_",
+            "launch_",
+            "tao",
+            "",
+        ] {
+            assert!(!is_server_target(target), "{target}");
+        }
+    }
+
+    /// A record through the same chain `setup_logging` builds: level filters, then `file_output`.
+    /// Returns what reached (aw-tauri.log, aw-server-rust.log).
+    fn route(
+        server_log: bool,
+        target: &str,
+        level: log::Level,
+        aw_debug: bool,
+    ) -> (Option<String>, Option<String>) {
+        let (app_tx, app_rx) = std::sync::mpsc::channel::<String>();
+        let (server_tx, server_rx) = std::sync::mpsc::channel::<String>();
+        let server_output = server_log.then(|| fern::Output::from(server_tx));
+        let (_, logger) = with_levels(fern::Dispatch::new(), aw_debug, false)
+            .chain(file_output(app_tx.into(), server_output))
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .target(target)
+                .level(level)
+                .args(format_args!("hello"))
+                .build(),
+        );
+        (app_rx.try_recv().ok(), server_rx.try_recv().ok())
+    }
+
+    #[test]
+    fn embedded_server_warnings_reach_the_server_log() {
+        // These were filtered at Error, so failed imports left nothing in any log (#1610).
+        for aw_debug in [false, true] {
+            for (target, level) in [
+                ("aw_server::endpoints::import", log::Level::Warn),
+                ("aw_server", log::Level::Info),
+                ("aw_datastore::worker", log::Level::Info),
+            ] {
+                assert_eq!(
+                    route(true, target, level, aw_debug),
+                    (None, Some("hello\n".into())),
+                    "{target} {level} debug={aw_debug}"
+                );
+            }
+            // Server crates are pinned at Info by with_levels, even under AW_DEBUG.
+            assert_eq!(
+                route(true, "aw_server", log::Level::Debug, aw_debug),
+                (None, None)
+            );
+        }
+        // Other crates stay quiet.
+        assert_eq!(
+            route(true, "tao::platform_impl", log::Level::Warn, false),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn file_output_caps_app_debug_even_when_enabled() {
+        // Unlike server Debug, this passes with_levels and exercises the downstream file cap.
+        assert!(passes("aw_tauri_lib", log::Level::Debug, true));
+        for server_log in [false, true] {
+            assert_eq!(
+                route(server_log, "aw_tauri_lib", log::Level::Debug, true),
+                (None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn app_records_stay_in_the_app_log() {
+        assert_eq!(
+            route(true, "aw_tauri_lib::manager", log::Level::Warn, false),
+            (Some("hello\n".into()), None)
+        );
+    }
+
+    #[test]
+    fn server_records_fall_back_to_the_app_log() {
+        // Without a server log, the server's records go to aw-tauri.log rather than nowhere.
+        assert_eq!(
+            route(
+                false,
+                "aw_server::endpoints::import",
+                log::Level::Warn,
+                false
+            ),
+            (Some("hello\n".into()), None)
+        );
+    }
+
+    #[test]
     fn rocket_filter_never_raises_the_default_level() {
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true), (true, true)] {
-            for target in ["rocket", "rocket::launch", "rocket::server::_"] {
+            for target in [
+                "rocket",
+                "rocket::launch",
+                "rocket::launch::_",
+                "rocket::server::_",
+            ] {
                 for level in [
                     log::Level::Error,
                     log::Level::Warn,
@@ -343,6 +535,11 @@ mod tests {
         for (aw_debug, aw_trace) in [(false, false), (true, false), (false, true)] {
             for (target, level, message) in [
                 ("rocket::server", log::Level::Info, "GET /?token=s3cret:"),
+                (
+                    "rocket::launch::_",
+                    log::Level::Warn,
+                    "Launch diagnostic: /?token=s3cret",
+                ),
                 (
                     "rocket::server::_",
                     log::Level::Error,
@@ -440,5 +637,60 @@ mod tests {
         assert!(passes("rocket::server", log::Level::Warn, true));
         assert!(passes("aw_tauri_lib", log::Level::Debug, true));
         assert!(passes("aw_server::endpoints", log::Level::Info, true));
+    }
+
+    #[test]
+    fn rotated_log_name_requires_rotation_timestamp() {
+        assert!(is_rotated_log_name(
+            "aw-tauri.2026-01-02_03-04-05.log",
+            "aw-tauri"
+        ));
+        assert!(!is_rotated_log_name("aw-tauri.log", "aw-tauri"));
+        assert!(!is_rotated_log_name("aw-tauri.bugreport.log", "aw-tauri"));
+        assert!(!is_rotated_log_name("aw-tauri.2026-01-02.log", "aw-tauri"));
+        assert!(!is_rotated_log_name(
+            "aw-tauri-x.2026-01-02_03-04-05.log",
+            "aw-tauri"
+        ));
+    }
+
+    #[test]
+    fn cleanup_keeps_user_saved_logs() {
+        let dir = std::env::temp_dir().join(format!("aw-tauri-cleanup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("aw-tauri.bugreport.log");
+        fs::write(&keep, "user saved").unwrap();
+        let oldest =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&keep)
+            .unwrap()
+            .set_modified(oldest)
+            .unwrap();
+        for i in 0..=MAX_ROTATED_LOGS {
+            let path = dir.join(format!("aw-tauri.2026-01-{:02}_00-00-00.log", i + 1));
+            fs::write(&path, "x").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(oldest + std::time::Duration::from_secs((i as u64 + 1) * 10))
+                .unwrap();
+        }
+
+        cleanup_old_logs(&dir, "aw-tauri").unwrap();
+
+        assert!(keep.exists());
+        // The oldest rotated log is pruned; the newest MAX_ROTATED_LOGS remain.
+        assert!(!dir.join("aw-tauri.2026-01-01_00-00-00.log").exists());
+        let rotated = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_rotated_log_name(&e.file_name().to_string_lossy(), "aw-tauri"))
+            .count();
+        assert_eq!(rotated, MAX_ROTATED_LOGS);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

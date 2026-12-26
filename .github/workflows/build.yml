@@ -87,6 +87,16 @@ jobs:
           sudo apt-get update
            sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev xdg-utils
 
+      - name: Set the .deb's libc6 floor to this runner's glibc
+        # The binary links against the build host's glibc, so a .deb built on
+        # 24.04 needs 2.39 and one built on 22.04 needs only 2.35. Merged into
+        # tauri.conf.json through tauri build --config.
+        if: startsWith(matrix.platform, 'ubuntu')
+        run: |
+          glibc=$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
+          printf '{"bundle":{"linux":{"deb":{"depends":["libc6 (>= %s)"]}}}}\n' "$glibc" > "$RUNNER_TEMP/deb-libc.json"
+          echo "DEB_LIBC_CONFIG=--config $RUNNER_TEMP/deb-libc.json" >> "$GITHUB_ENV"
+
       - name: Rust setup
         uses: dtolnay/rust-toolchain@stable
 
@@ -105,7 +115,7 @@ jobs:
         run: npm ci
 
       - name: Download prebuild outputs
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: prebuild
 
@@ -168,7 +178,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ env.DEB_LIBC_CONFIG }}
 
       - name: Upload Linux artifacts (AppImage)
         if: startsWith(matrix.platform, 'ubuntu')

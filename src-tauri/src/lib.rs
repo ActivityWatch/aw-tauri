@@ -31,10 +31,13 @@ mod mini;
 mod module_alert_ui;
 mod profile;
 mod release_version;
+mod server_error;
 mod toast_identity;
+mod update_channel;
 mod updater_ui;
 mod webkit_env;
 
+pub use autostart_entry::drop_foreign_appimage_env;
 pub use profile::{export_profile, is_testing, resolve_profile, DEFAULT_PROFILE, TESTING_PROFILE};
 pub use webkit_env::apply as apply_webkit_env_workarounds;
 
@@ -368,6 +371,11 @@ fn write_formatted_config(config: &UserConfig, path: &Path) -> Result<(), std::i
         "auto_download = {}\n",
         config.updates.auto_download
     ));
+    output.push_str("# \"stable\", or \"beta\" to also receive prereleases\n");
+    output.push_str(&format!(
+        "channel = \"{}\"\n",
+        config.updates.channel.as_str()
+    ));
 
     // Add module_args section, for modules that aren't autostarted but still need args
     // when launched manually (e.g. from the tray menu) or restarted after a crash
@@ -416,6 +424,15 @@ fn legacy_import_mode(
     }
 }
 
+/// Whether opening the database may finish an import that was interrupted, by
+/// a crash, a shutdown or an impatient user. The datastore knows from a marker
+/// in the database whether there is one (ActivityWatch/aw-server-rust#964);
+/// without that marker it leaves an existing database alone. Same rule as
+/// [`legacy_import_mode`]: only the default profile, never in testing mode.
+fn may_finish_legacy_import(profile: &str, testing: bool) -> bool {
+    profile::is_default(profile) && !testing
+}
+
 /// Run python aw-server's database import if [`legacy_import_mode`] says so.
 /// Must run after `aw_server::dirs::db_path` (which does the v0.14.0
 /// migration) and before anything else opens `db_path`: the unforced import
@@ -446,7 +463,7 @@ pub(crate) fn legacy_import_if_needed(db_path: &str, profile: &str, testing: boo
         aw_datastore::LegacyImportOptions {
             enabled: true,
             force,
-            db_path_override: None,
+            ..Default::default()
         },
     );
     // The import runs in the worker before it serves requests; wait for it.
@@ -747,6 +764,10 @@ pub struct UpdatesConfig {
     /// When false, prompt the user before starting the download.
     #[serde(default = "default_auto_download")]
     pub auto_download: bool,
+    /// `"stable"` (default) or `"beta"`. Beta also offers prereleases; see
+    /// `update_channel`. Ignored by builds with their own feed (research).
+    #[serde(default)]
+    pub channel: update_channel::UpdateChannel,
 }
 
 fn default_auto_download() -> bool {
@@ -762,6 +783,7 @@ impl Default for UpdatesConfig {
         Self {
             check: default_true(),
             auto_download: default_auto_download(),
+            channel: update_channel::UpdateChannel::default(),
         }
     }
 }
@@ -927,6 +949,80 @@ mod config_default_tests {
     }
 
     #[test]
+    fn unknown_update_channel_preserves_user_config() {
+        for channel in [
+            r#""Beta""#,
+            r#""nightly""#,
+            r#""""#,
+            "1",
+            "true",
+            r#"["beta"]"#,
+            r#"{ value = "beta" }"#,
+        ] {
+            let source = format!(
+                r#"
+port = 5666
+discovery_paths = ["custom-modules"]
+[autostart]
+enabled = false
+minimized = false
+modules = [{{ name = "aw-watcher-afk", args = "--custom" }}]
+[module_args]
+aw-server = "--no-gui"
+[updates]
+check = false
+auto_download = false
+channel = {channel}
+"#
+            );
+            let config = super::parse_config_bytes(source.as_bytes())
+                .expect("an unknown update channel must not reject the user's config");
+            assert_eq!(config.port, 5666);
+            assert_eq!(
+                config.discovery_paths,
+                vec![std::path::PathBuf::from("custom-modules")]
+            );
+            assert!(!config.autostart.enabled);
+            assert!(!config.autostart.minimized);
+            assert_eq!(module_names(&config.autostart), vec!["aw-watcher-afk"]);
+            assert_eq!(config.autostart.modules[0].args(), "--custom");
+            assert_eq!(config.module_args["aw-server"], "--no-gui");
+            assert!(!config.updates.check);
+            assert!(!config.updates.auto_download);
+            assert_eq!(
+                config.updates.channel,
+                super::update_channel::UpdateChannel::Stable
+            );
+        }
+    }
+
+    #[test]
+    fn update_channel_defaults_to_stable_and_round_trips() {
+        use super::update_channel::UpdateChannel;
+        let config: UserConfig = toml::from_str("port = 5666\ndiscovery_paths = []\n")
+            .expect("a config without [updates] should parse");
+        assert_eq!(config.updates.channel, UpdateChannel::Stable);
+
+        let mut config: UserConfig =
+            toml::from_str("port = 5666\ndiscovery_paths = []\n[updates]\nchannel = \"beta\"\n")
+                .expect("config should parse");
+        assert_eq!(config.updates.channel, UpdateChannel::Beta);
+
+        let dir =
+            std::env::temp_dir().join(format!("aw-tauri-update-channel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            config.updates.channel = channel;
+            super::write_formatted_config(&config, &path).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            let reread: UserConfig = toml::from_str(&written).expect("written config parses");
+            assert_eq!(reread.updates.channel, channel, "{written}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn listed_modules_skip_the_default_watcher_lookup() {
         let before = super::DEFAULT_MODULE_LOOKUPS.with(|n| n.get());
         let config: UserConfig = toml::from_str(
@@ -1066,12 +1162,92 @@ fn load_existing_config(path: &Path, malformed: impl FnOnce()) -> UserConfig {
     }
 }
 
+/// Marker the Windows installer writes when the user unchecks
+/// "Check for updates automatically" before first run (so we do not have to
+/// pre-create `config.toml` and skip first-run defaults).
+pub(crate) const INSTALLER_DISABLE_UPDATE_CHECK: &str = "disable-update-check";
+
+/// Honor the installer opt-out marker without replacing a missing config.
+pub(crate) fn with_installer_update_opt_out(
+    mut config: UserConfig,
+    marker_present: bool,
+) -> UserConfig {
+    if marker_present {
+        config.updates.check = false;
+    }
+    config
+}
+
+fn remove_installer_marker(marker_path: &Path) {
+    if let Err(e) = std::fs::remove_file(marker_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Failed to remove installer marker {:?}: {}", marker_path, e);
+        }
+    }
+}
+
+/// Writes the first-run `config.toml`. The installer marker seeds
+/// `updates.check = false` here, and is consumed once that value is
+/// persisted, so later edits to `config.toml` are never overridden by it.
+fn write_first_run_config(config_path: &Path, marker_path: &Path) -> UserConfig {
+    // First run records the resolved watchers explicitly so the new
+    // file documents what will start. A later full rewrite preserves an
+    // absent list instead (see `write_formatted_config`).
+    let mut config = UserConfig::default();
+    config.autostart.modules_defaulted = false;
+    let config = with_installer_update_opt_out(config, marker_path.is_file());
+    create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
+    write_formatted_config(&config, config_path).expect("Failed to write config file");
+    remove_installer_marker(marker_path);
+    config
+}
+
+/// Applies the installer marker to a config that already exists (the user
+/// unchecked "Check for updates" while upgrading or reinstalling). The opt-out is
+/// written into `config.toml` through `toml_edit` (comments and other keys stay)
+/// and the marker is consumed, so it is a one-shot instruction: a later hand edit
+/// of `check` sticks, and a stale marker cannot re-apply after a config reset.
+/// A config that cannot be parsed or written is left untouched and keeps the
+/// marker; the opt-out still holds for this run.
+fn apply_installer_marker_to_existing_config(
+    config_path: &Path,
+    marker_path: &Path,
+    config: UserConfig,
+) -> UserConfig {
+    if !marker_path.is_file() {
+        return config;
+    }
+    let config = with_installer_update_opt_out(config, true);
+    let persisted = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|source| source.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|mut doc| {
+            let updates = doc
+                .entry("updates")
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()?;
+            updates.insert("check", toml_edit::value(false));
+            Some(doc.to_string())
+        })
+        .map(|edited| config_edit::write_atomic(config_path, edited).is_ok())
+        .unwrap_or(false);
+    if persisted {
+        remove_installer_marker(marker_path);
+    } else {
+        warn!(
+            "Could not persist the installer update opt-out; keeping the marker for the next start"
+        );
+    }
+    config
+}
+
 pub(crate) fn get_config() -> &'static UserConfig {
     CONFIG.get_or_init(|| {
         let config_path = get_config_path();
+        let marker_path = config_path.with_file_name(INSTALLER_DISABLE_UPDATE_CHECK);
         if config_path.exists() {
             FIRST_RUN.set(false).expect("Failed to set FIRST_RUN");
-            load_existing_config(&config_path, || {
+            let config = load_existing_config(&config_path, || {
                 if !is_daemon_mode() && !is_mini_mode() {
                     let app = get_app_handle();
                     app.dialog()
@@ -1080,26 +1256,20 @@ pub(crate) fn get_config() -> &'static UserConfig {
                         .title("Error")
                         .show(|_| {});
                 }
-            })
+            });
+            apply_installer_marker_to_existing_config(&config_path, &marker_path, config)
         } else {
             FIRST_RUN.set(true).expect("failed to set FIRST_RUN");
-
-            // First run records the resolved watchers explicitly so the new
-            // file documents what will start. A later full rewrite preserves an
-            // absent list instead (see `write_formatted_config`).
-            let mut config = UserConfig::default();
-            config.autostart.modules_defaulted = false;
-            create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
             // Record that the login registration is still due *before* the config
             // file exists. A first start that fails (aw-qt holds the port, app
             // closed during the import) must still count as the first one next
             // time, and the marker may not be lost if only one of the two writes
             // lands. No GUI, no login item to register.
             if !is_daemon_mode() && !is_mini_mode() {
+                create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
                 autostart::begin_first_run();
             }
-            write_formatted_config(&config, &config_path).expect("Failed to write config file");
-            config
+            write_first_run_config(&config_path, &marker_path)
         }
     })
 }
@@ -1115,9 +1285,19 @@ fn run_daemon() {
         .port
         .unwrap_or(if testing { 5666 } else { config.port });
 
-    if !is_port_available(port).expect("Failed to check port availability") {
-        eprintln!("Error: port {} is already in use", port);
-        std::process::exit(1);
+    match is_port_available(port) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("{}", server_error::StartupError::port_conflict(port));
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                server_error::StartupError::from_port_check(port, &error)
+            );
+            std::process::exit(1);
+        }
     }
 
     let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
@@ -1137,7 +1317,10 @@ fn run_daemon() {
         }
     };
     legacy_import_if_needed(&db_path, &cli_args.profile, testing);
-    let datastore = aw_datastore::Datastore::new(db_path, false);
+    let datastore = aw_datastore::Datastore::new(
+        db_path,
+        may_finish_legacy_import(&cli_args.profile, testing),
+    );
     let daemon_notify_enabled = read_notify_enabled(&datastore);
     // The tray leaves out its support item once the user says they already support us.
     manager::set_supporter(read_supporter(&datastore));
@@ -1216,28 +1399,44 @@ fn run_daemon() {
     }
 }
 
+/// Show why startup failed in a dialog, and exit once it is dismissed.
+///
+/// Not a notification: somebody who just started the app must see the reason, and
+/// a notification can be missed or switched off.
+fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+    error!("{failure}");
+    let app = app.clone();
+    app.clone()
+        .dialog()
+        .message(dialog_text(failure.to_string()))
+        .kind(MessageDialogKind::Error)
+        .title("ActivityWatch could not start")
+        .show(move |_| app.exit(1));
+}
+
 /// Prepare the aw-server state, config, and dashboard URL.
 /// Shared by mini mode and the Tauri GUI mode.
 pub(crate) fn prepare_aw_server(
     user_config: &UserConfig,
     cli_args: &CliArgs,
-) -> Result<(Url, ServerState, AWConfig, String), String> {
+) -> Result<(Url, ServerState, AWConfig, String), server_error::StartupError> {
     let testing = cli_args.testing;
-    let legacy_import = false;
-
-    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
 
     // Port priority: CLI flag > testing default (5666) > config file
     let port = cli_args
         .port
         .unwrap_or(if testing { 5666 } else { user_config.port });
-    aw_config.port = port;
 
     // Check port availability before opening the datastore — opening the SQLite
     // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
-    if !is_port_available(port).map_err(|e| format!("Failed to check port availability: {e}"))? {
-        return Err(format!("Port {} is already in use", port));
+    if !is_port_available(port)
+        .map_err(|e| server_error::StartupError::from_port_check(port, &e))?
+    {
+        return Err(server_error::StartupError::port_conflict(port));
     }
+
+    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
+    aw_config.port = port;
 
     let db_path = aw_server::dirs::db_path(&cli_args.profile)
         .map_err(|_| "Failed to get db path".to_string())?
@@ -1255,7 +1454,9 @@ pub(crate) fn prepare_aw_server(
             info!("Using webui path: {}", path_str);
             Some(asset_path)
         } else {
-            return Err("Path set via env var AW_WEBUI_DIR does not exist".to_string());
+            return Err("Path set via env var AW_WEBUI_DIR does not exist"
+                .to_string()
+                .into());
         }
     } else {
         info!("Using bundled assets");
@@ -1263,7 +1464,10 @@ pub(crate) fn prepare_aw_server(
     };
 
     let server_state = ServerState::new(
-        aw_datastore::Datastore::new(db_path.clone(), legacy_import),
+        aw_datastore::Datastore::new(
+            db_path.clone(),
+            may_finish_legacy_import(&cli_args.profile, testing),
+        ),
         aw_server::endpoints::AssetResolver::new(asset_path_opt),
         device_id,
     );
@@ -1287,11 +1491,12 @@ pub(crate) fn prepare_aw_server(
 /// `ignite` does not bind either — Rocket binds inside `launch`, and only reaches
 /// `on_liftoff` once the listener is bound. That is the first moment a start can
 /// be called successful, so the signal comes from there.
+#[allow(clippy::result_large_err)] // the type is Rocket's, and this runs once
 async fn run_server(
     server_state: ServerState,
     aw_config: AWConfig,
     bound: mpsc::Sender<()>,
-) -> Result<(), String> {
+) -> Result<(), rocket::Error> {
     // A fairing closure must be `Sync`, and `mpsc::Sender` is not, hence the lock.
     let bound = std::sync::Arc::new(Mutex::new(bound));
     let rocket = build_rocket(server_state, aw_config).attach(rocket::fairing::AdHoc::on_liftoff(
@@ -1305,7 +1510,7 @@ async fn run_server(
             })
         },
     ));
-    rocket.launch().await.map(|_| ()).map_err(|e| e.to_string())
+    rocket.launch().await.map(|_| ())
 }
 
 /// Result of waiting for the server to bind its listener.
@@ -1367,6 +1572,38 @@ fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
     };
     info!("Opening external URL in browser: {}", parsed);
     opener(parsed.as_str());
+}
+
+/// The updater for `channel`: the build's configured feed, or the beta feed
+/// when a standard build opts in (see `update_channel`).
+fn build_updater(
+    handle: &AppHandle,
+    channel: update_channel::UpdateChannel,
+) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater> {
+    let configured: Vec<tauri::Url> = handle
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|c| c.get("endpoints"))
+        .and_then(|e| serde_json::from_value(e.clone()).ok())
+        .unwrap_or_default();
+    let mut builder = handle
+        .updater_builder()
+        .version_comparator(|current, release| {
+            update_channel::is_newer(&current, &release.version)
+        });
+    match update_channel::endpoint_override(&configured, channel) {
+        Some(endpoints) => {
+            info!("Using beta update feed: {}", endpoints[0]);
+            builder = builder.endpoints(endpoints)?;
+        }
+        None if channel == update_channel::UpdateChannel::Beta => {
+            info!("Beta channel ignored: this build has its own update feed");
+        }
+        None => {}
+    }
+    builder.build()
 }
 
 /// Downloads and installs an update, showing a progress dialog.
@@ -1566,6 +1803,7 @@ pub fn run() {
     if cli_args.verbose {
         std::env::set_var("AW_DEBUG", "1");
     }
+    manager::bypass_proxy_for_local_server();
 
     // Initialize logging
     if let Err(e) = logging::setup_logging() {
@@ -1647,14 +1885,9 @@ pub fn run() {
                     match prepare_aw_server(user_config, cli_args) {
                         Ok(server) => server,
                         Err(message) => {
-                            // Show the error and exit once it's dismissed. Panicking here, as
-                            // before, killed the process before the dialog ever appeared.
-                            error!("{message}");
-                            app.dialog()
-                                .message(dialog_text(message))
-                                .kind(MessageDialogKind::Error)
-                                .title("Error")
-                                .show(|_| std::process::exit(1));
+                            // Exit only once the dialog is dismissed. Panicking here killed
+                            // the process before the dialog ever appeared.
+                            show_server_error(app.handle(), message);
                             return Ok(());
                         }
                     };
@@ -1797,25 +2030,33 @@ pub fn run() {
                 let server_app = app.handle().clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let exit_code = match rocket_handle.await {
+                    let failure = match rocket_handle.await {
                         Ok(Ok(_)) => {
                             info!("Server shut down, exiting");
-                            0
+                            None
                         }
                         Ok(Err(e)) => {
                             error!("Server exited with error: {e:?}");
-                            1
+                            Some(server_error::StartupError::from_launch(server_port, &e))
                         }
                         Err(join_err) => {
                             error!("Rocket task panicked: {join_err:?}");
-                            1
+                            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
                         }
                     };
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    server_app.exit(exit_code);
+                    if let Some(failure) = failure {
+                        if failure.is_port_conflict() {
+                            show_server_error(&server_app, failure);
+                        } else {
+                            server_app.exit(1);
+                        }
+                    } else {
+                        server_app.exit(0);
+                    }
                 });
 
                 let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)
@@ -1873,9 +2114,9 @@ pub fn run() {
                     } else if event.id().0 == "config_folder" {
                         let config_path = get_config_path();
                         let config_dir = config_path.parent().unwrap_or(&config_path);
-                        app.opener()
-                            .reveal_item_in_dir(config_dir)
-                            .expect("Failed to open config folder");
+                        if let Err(e) = app.opener().reveal_item_in_dir(config_dir) {
+                            warn!("Failed to open config folder: {e}");
+                        }
                     } else if event.id().0 == "log_folder" {
                         match logging::get_log_path() {
                             Ok(log_path) => {
@@ -1937,7 +2178,9 @@ pub fn run() {
                     "Autoupdate configuration: auto_download = {}",
                     get_config().updates.auto_download
                 );
-                match handle.updater() {
+                let channel = get_config().updates.channel;
+                info!("Update channel: {}", channel.as_str());
+                match build_updater(&handle, channel) {
                     Ok(updater) => match updater.check().await {
                         Ok(Some(update)) => {
                             let auto_download = get_config().updates.auto_download;
@@ -2034,14 +2277,168 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        already_running_message, build_dashboard_url, default_linux_modules,
-        export_saved_dialog_text, load_existing_config, open_external_with, parse_config_bytes,
-        rejected_launch_message, run_server, update_prompt_body, wait_for_listening, AWConfig,
+        already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
+        default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
+        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
+        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
         ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn installer_opt_out_marker_disables_update_check_without_touching_other_fields() {
+        let on = UserConfig::default();
+        assert!(on.updates.check);
+        let off = with_installer_update_opt_out(on.clone(), true);
+        assert!(!off.updates.check);
+        assert_eq!(off.updates.auto_download, on.updates.auto_download);
+        assert_eq!(off.port, on.port);
+        let kept = with_installer_update_opt_out(on.clone(), false);
+        assert!(kept.updates.check);
+    }
+
+    fn marker_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aw-tauri-marker-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn first_run_with_marker_writes_check_false_and_consumes_marker() {
+        let dir = marker_test_dir("present");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(&marker, "").unwrap();
+
+        let config = write_first_run_config(&config_path, &marker);
+
+        assert!(!config.updates.check);
+        assert!(!marker.exists(), "marker must be consumed once persisted");
+        let reloaded = load_existing_config(&config_path, || panic!("config must parse"));
+        assert!(
+            !reloaded.updates.check,
+            "opt-out must be persisted in config.toml"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_without_marker_keeps_update_check_on() {
+        let dir = marker_test_dir("absent");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+
+        let config = write_first_run_config(&config_path, &marker);
+
+        assert!(config.updates.check);
+        let reloaded = load_existing_config(&config_path, || panic!("config must parse"));
+        assert!(reloaded.updates.check);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_gets_marker_persisted_once_then_hand_edit_sticks() {
+        let dir = marker_test_dir("existing");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(
+            &config_path,
+            "# my notes\nport = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n\n[updates]\ncheck = true\n",
+        )
+        .unwrap();
+        // Upgrade or reinstall over an existing install, user opted out.
+        std::fs::write(&marker, "").unwrap();
+
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(!config.updates.check);
+        assert!(!marker.exists(), "marker must be consumed once persisted");
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("# my notes"), "{on_disk}");
+        assert!(on_disk.contains("check = false"), "{on_disk}");
+
+        // The user re-enables checks by hand; with the marker gone it sticks.
+        std::fs::write(
+            &config_path,
+            on_disk.replace("check = false", "check = true"),
+        )
+        .unwrap();
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+        assert!(config.updates.check);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_without_updates_table_gets_one() {
+        let dir = marker_test_dir("no-updates-table");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(
+            &config_path,
+            "port = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n",
+        )
+        .unwrap();
+        std::fs::write(&marker, "").unwrap();
+
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(!config.updates.check);
+        let reloaded = load_existing_config(&config_path, || panic!("config must parse"));
+        assert!(!reloaded.updates.check);
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_without_marker_is_left_unchanged() {
+        let dir = marker_test_dir("existing-no-marker");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        let original = "port = 5601\ndiscovery_paths = []\n\n[autostart]\nenabled = true\nminimized = false\n\n[updates]\ncheck = true\n";
+        std::fs::write(&config_path, original).unwrap();
+
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(config.updates.check);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_config_keeps_marker_and_file_but_opts_out_for_this_run() {
+        let dir = marker_test_dir("malformed");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(&config_path, "port = [oops").unwrap();
+        std::fs::write(&marker, "").unwrap();
+
+        let mut flagged = false;
+        let loaded = load_existing_config(&config_path, || flagged = true);
+        assert!(flagged);
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        assert!(!config.updates.check);
+        assert!(marker.exists(), "marker kept until it can be persisted");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "port = [oops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn open_external_only_hands_web_links_to_the_os() {
@@ -2085,6 +2482,21 @@ mod tests {
             .collect();
         assert!(parse_config_bytes(&utf16).is_err());
         assert!(parse_config_bytes(b"port = 5600\n\xff").is_err());
+    }
+
+    #[test]
+    fn occupied_port_explains_how_to_recover() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let args = crate::CliArgs {
+            port: Some(listener.local_addr().unwrap().port()),
+            profile: format!("port-conflict-test-{}", std::process::id()),
+            ..crate::CliArgs::default()
+        };
+        let error = match crate::prepare_aw_server(&UserConfig::default(), &args) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("occupied port was accepted"),
+        };
+        assert!(error.contains("Quit"), "no recovery advice: {error}");
     }
 
     #[test]
@@ -2163,9 +2575,10 @@ mod tests {
             "a port already in use must not report a listening server"
         );
         let outcome = tauri::async_runtime::block_on(handle).expect("server task must not panic");
+        let error = outcome.expect_err("the bind failure must be reported");
         assert!(
-            outcome.is_err(),
-            "the bind failure must be reported: {outcome:?}"
+            crate::server_error::StartupError::from_launch(port, &error).is_port_conflict(),
+            "the dialog must be able to name the port conflict: {error}"
         );
         drop(occupied);
         remove_temp_db(&db);
@@ -2667,7 +3080,7 @@ mod tests {
 
 #[cfg(test)]
 mod legacy_import_tests {
-    use super::{legacy_import_if_needed, legacy_import_mode};
+    use super::{legacy_import_if_needed, legacy_import_mode, may_finish_legacy_import};
 
     #[test]
     fn legacy_import_mode_rules() {
@@ -2695,6 +3108,14 @@ mod legacy_import_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn only_the_default_profile_finishes_an_interrupted_import() {
+        assert!(may_finish_legacy_import("default", false));
+        assert!(!may_finish_legacy_import("default", true));
+        assert!(!may_finish_legacy_import("testing", false));
+        assert!(!may_finish_legacy_import("research", false));
     }
 
     #[test]

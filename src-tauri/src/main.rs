@@ -34,7 +34,9 @@ struct Cli {
 }
 
 fn main() {
-    // Before anything spawns threads or initializes GTK/WebKit.
+    // Before anything spawns threads or initializes GTK/WebKit. The foreign
+    // APPIMAGE check comes first: the WebKit workaround keys off APPIMAGE too.
+    aw_tauri_lib::drop_foreign_appimage_env();
     aw_tauri_lib::apply_webkit_env_workarounds();
     let cli = Cli::parse();
     let profile = match aw_tauri_lib::resolve_profile(cli.profile.as_deref(), cli.testing) {

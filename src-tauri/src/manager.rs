@@ -376,12 +376,12 @@ impl ManagerState {
         self.notify_enabled = enabled;
         NOTIFY_ENABLED_GLOBAL.store(enabled, AtomicOrdering::Relaxed);
         // Sync the tray checkmark via the cached item
-        if let Ok(cache) = TRAY_MENU_CACHE.lock() {
-            if let Some(c) = cache.as_ref() {
-                if let Some(item) = c.notify_item.as_ref() {
-                    let _ = item.set_checked(enabled);
-                }
-            }
+        let notify_item = TRAY_MENU_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref()?.notify_item.clone());
+        if let Some(item) = notify_item {
+            let _ = item.set_checked(enabled);
         }
         // Start or stop the module immediately
         if enabled {
@@ -416,7 +416,22 @@ struct TrayMenuCache {
     notify_item: Option<CheckMenuItem<Wry>>,
 }
 
+/// Never hold this lock across a Tauri menu call. Off the main thread those calls wait for the
+/// main thread, which takes this lock itself when the notify toggle is clicked. Clone the items
+/// out and release the lock first.
 static TRAY_MENU_CACHE: Mutex<Option<TrayMenuCache>> = Mutex::new(None);
+
+/// Make a checkmark match `current()`, which another thread may change while `set_checked` waits
+/// for the main thread. Repeats until the value it set is still the current one.
+fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
+    loop {
+        let checked = current();
+        set_checked(checked);
+        if current() == checked {
+            return;
+        }
+    }
+}
 
 fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEvent>>) {
     // In mini mode, forward state to the mini event loop instead of Tauri
@@ -450,32 +465,48 @@ fn update_tray_menu(modules: ModulesSnapshot, event_tx: &Option<Sender<ManagerEv
         .filter(|(_, run_state)| run_state.is_some())
         .map(|(name, _)| name.clone())
         .collect();
-    let mut cache = TRAY_MENU_CACHE
+    // Same running group as last build: ordering is unchanged, so only sync checked state.
+    let cached_items = TRAY_MENU_CACHE
         .lock()
-        .expect("Failed to lock tray menu cache");
-    match cache.as_ref() {
-        // Same running group as last build: ordering is unchanged, so only sync checked state.
-        Some(c) if c.running_keys == running_keys => {
-            for (name, run_state) in modules.iter() {
-                if let (Some(item), Some(running)) = (c.module_items.get(name), run_state) {
-                    if let Err(e) = item.set_checked(*running) {
-                        error!("Failed to update tray checked state for {name}: {e}");
-                    }
+        .expect("Failed to lock tray menu cache")
+        .as_ref()
+        .filter(|c| c.running_keys == running_keys)
+        .map(|c| c.module_items.clone());
+    if let Some(module_items) = cached_items {
+        for (name, run_state) in modules.iter() {
+            if let (Some(item), Some(running)) = (module_items.get(name), run_state) {
+                if let Err(e) = item.set_checked(*running) {
+                    error!("Failed to update tray checked state for {name}: {e}");
                 }
             }
-            trace!("synced tray menu state");
         }
-        // First build, or a module joined the running group: rebuild to reorder the menu.
-        _ => {
-            let (module_items, notify_item) = build_tray_menu(app, modules);
-            *cache = Some(TrayMenuCache {
-                module_items,
-                running_keys,
-                notify_item,
-            });
-            trace!("built tray menu");
-        }
+        trace!("synced tray menu state");
+        return;
     }
+
+    // First build, or a module joined the running group: rebuild to reorder the menu.
+    let (module_items, notify_item) = build_tray_menu(app, modules);
+    let previous = TRAY_MENU_CACHE
+        .lock()
+        .expect("Failed to lock tray menu cache")
+        .replace(TrayMenuCache {
+            module_items,
+            running_keys,
+            notify_item: notify_item.clone(),
+        });
+    drop(previous);
+    // A notify toggle during the build updated the previous menu's item, not this one.
+    if let Some(item) = notify_item {
+        sync_checked(
+            || NOTIFY_ENABLED_GLOBAL.load(AtomicOrdering::Relaxed),
+            |checked| {
+                if let Err(e) = item.set_checked(checked) {
+                    error!("Failed to update tray notify state: {e}");
+                }
+            },
+        );
+    }
+    trace!("built tray menu");
 }
 
 fn build_tray_menu(
@@ -1085,6 +1116,46 @@ fn start_module_thread(
     start_generic_module_thread(name, path, custom_args, server_port, tx);
 }
 
+/// Reach the server on this computer although a proxy is set.
+///
+/// With `http_proxy` set, many HTTP libraries send requests for 127.0.0.1 to the proxy too, which
+/// can't answer them: modules record nothing, and our own window stays empty. Servers elsewhere are
+/// still reached through the proxy. Call it before any thread starts; modules inherit it.
+pub(crate) fn bypass_proxy_for_local_server() {
+    if let Some(value) = no_proxy_with_local_hosts(|name| env::var(name).ok()) {
+        // Programs differ in which spelling they read first. Windows treats both as one.
+        env::set_var("NO_PROXY", &value);
+        #[cfg(not(windows))]
+        env::set_var("no_proxy", &value);
+    }
+}
+
+/// The user's own `NO_PROXY` entries plus this computer, or `None` if nothing needs to change.
+fn no_proxy_with_local_hosts(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // Without a proxy variable, leave the environment alone: on Windows and macOS, NO_PROXY alone
+    // makes Python ignore the proxy from the system settings.
+    let proxy_is_set = ["http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .flat_map(|name| [name.to_string(), name.to_uppercase()])
+        .any(|name| var(&name).is_some_and(|value| !value.is_empty()));
+    if !proxy_is_set {
+        return None;
+    }
+    let own = ["NO_PROXY", "no_proxy"].map(|name| var(name).unwrap_or_default());
+    let mut hosts: Vec<&str> = Vec::new();
+    let entries = own.iter().flat_map(|value| value.split(',')).map(str::trim);
+    for host in entries.chain(["127.0.0.1", "localhost", "::1"]) {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    // "*" (no proxy at all) in one spelling wins over a list in the other.
+    if hosts.contains(&"*") {
+        return Some("*".to_string());
+    }
+    Some(hosts.join(","))
+}
+
 fn start_generic_module_thread(
     name: String,
     path: PathBuf,
@@ -1108,12 +1179,7 @@ fn start_generic_module_thread(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
-        // Use custom args if provided, otherwise only pass port arg if it's not the default (5600)
-        if let Some(ref args) = custom_args {
-            command.args(args);
-        } else if server_port != 5600 {
-            command.args(["--port", server_port.to_string().as_str()]);
-        }
+        command.args(generic_module_args(custom_args.as_deref(), server_port));
 
         // Set creation flags on Windows to hide console window
         #[cfg(windows)]
@@ -1200,6 +1266,27 @@ fn start_generic_module_thread(
         })
         .expect("Failed to send module stopped message");
     });
+}
+
+/// Arguments for a generic module: the server port when that is not the default (5600), then
+/// its custom args, so a module with unrelated custom args still finds a server on another
+/// port. The port goes first because custom args may hold a subcommand or a `--` terminator,
+/// after which an appended `--port` would be misread. A `--port` the user wrote into the
+/// custom args wins, but only before the first `--`: anything after it belongs to a wrapped
+/// program, not the module.
+fn generic_module_args(custom_args: Option<&[String]>, server_port: u16) -> Vec<String> {
+    let custom = custom_args.unwrap_or_default();
+    let has_port = custom
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--port" || a.starts_with("--port="));
+    let mut args = Vec::with_capacity(custom.len() + 2);
+    if server_port != 5600 && !has_port {
+        args.push("--port".to_string());
+        args.push(server_port.to_string());
+    }
+    args.extend_from_slice(custom);
+    args
 }
 
 fn start_notify_module_thread(
@@ -1720,7 +1807,94 @@ fn find_windows_modules_in(roots: &[PathBuf], excluded: &[&str]) -> BTreeMap<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_module_args_add_the_server_port_before_custom_args() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5611),
+            ["--port", "5611", "--poll-interval", "30"]
+        );
+        assert_eq!(generic_module_args(None, 5611), ["--port", "5611"]);
+        // A subcommand and a `--` terminator stay after the port, so they still parse.
+        let sub = vec!["daemon".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&sub), 5611),
+            ["--port", "5611", "daemon"]
+        );
+        let terminated = vec!["--".to_string(), "x".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&terminated), 5611),
+            ["--port", "5611", "--", "x"]
+        );
+    }
+
+    #[test]
+    fn generic_module_args_leave_the_default_port_and_explicit_ports_alone() {
+        let custom = vec!["--poll-interval".to_string(), "30".to_string()];
+        assert_eq!(
+            generic_module_args(Some(&custom), 5600),
+            ["--poll-interval", "30"]
+        );
+        assert!(generic_module_args(None, 5600).is_empty());
+        for explicit in [vec!["--port", "5700"], vec!["--port=5700"]] {
+            let explicit: Vec<String> = explicit.into_iter().map(String::from).collect();
+            assert_eq!(generic_module_args(Some(&explicit), 5611), explicit);
+        }
+        // A `--port` after `--` belongs to the wrapped program, so the module still gets ours.
+        for wrapped in [
+            vec!["--", "some-cmd", "--port", "8080"],
+            vec!["--", "some-cmd", "--port=8080"],
+        ] {
+            let wrapped: Vec<String> = wrapped.into_iter().map(String::from).collect();
+            let mut expected = vec!["--port".to_string(), "5611".to_string()];
+            expected.extend(wrapped.iter().cloned());
+            assert_eq!(generic_module_args(Some(&wrapped), 5611), expected);
+        }
+    }
+
     use super::*;
+
+    fn no_proxy(vars: &[(&str, &str)]) -> Option<String> {
+        no_proxy_with_local_hosts(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn modules_reach_the_local_server_when_a_proxy_is_set() {
+        let proxy = "http://proxy.example:3128";
+        for name in ["http_proxy", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                no_proxy(&[(name, proxy)]).as_deref(),
+                Some("127.0.0.1,localhost,::1"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "localhost, .corp.example")
+            ])
+            .as_deref(),
+            Some("localhost,.corp.example,127.0.0.1,::1"),
+            "the user's own entries stay"
+        );
+        assert_eq!(
+            no_proxy(&[
+                ("http_proxy", proxy),
+                ("NO_PROXY", "*"),
+                ("no_proxy", ".corp.example")
+            ])
+            .as_deref(),
+            Some("*"),
+            "no proxy at all, in both spellings"
+        );
+        for unchanged in [&[][..], &[("http_proxy", "")], &[("NO_PROXY", "a")]] {
+            assert_eq!(no_proxy(unchanged), None, "{unchanged:?}");
+        }
+    }
 
     #[test]
     fn literal_backslash_split_keeps_windows_paths() {
@@ -1842,6 +2016,21 @@ mod tests {
         let module = state.modules.get_mut("aw-watcher").unwrap();
         assert!(module.stop_after_restart_limit(module.generation));
         assert!(module.pending_shutdown);
+    }
+
+    #[test]
+    fn sync_checked_follows_a_change_made_while_setting() {
+        let current = std::cell::Cell::new(false);
+        let shown = std::cell::RefCell::new(Vec::new());
+        sync_checked(
+            || current.get(),
+            |checked| {
+                shown.borrow_mut().push(checked);
+                // The user toggles while the first update waits for the main thread.
+                current.set(true);
+            },
+        );
+        assert_eq!(*shown.borrow(), [false, true]);
     }
 
     #[test]
