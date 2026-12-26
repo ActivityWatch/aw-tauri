@@ -48,32 +48,40 @@ fn rotate_if_larger_than(log_path: &Path, max_size: u64) -> Result<(), std::io::
     Ok(())
 }
 
+/// Returns true when `file_name` matches a rotated log `<log_name>.<suffix>.log`
+/// with a non-empty suffix (excluding the active `<log_name>.log`).
+fn is_rotated_log_name(file_name: &str, log_name: &str) -> bool {
+    file_name
+        .strip_prefix(log_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|suffix| !suffix.is_empty())
+}
+
 /// Remove old rotated logs, keeping only the most recent MAX_ROTATED_LOGS
 fn cleanup_old_logs(log_dir: &std::path::Path, log_name: &str) -> Result<(), std::io::Error> {
-    let mut rotated_logs: Vec<_> = fs::read_dir(log_dir)?
+    let mut rotated_logs: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(log_dir)?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("{}.", log_name))
-                && entry.file_name().to_string_lossy().ends_with(".log")
-                && entry.file_name().to_string_lossy() != format!("{}.log", log_name)
+            let name = entry.file_name();
+            is_rotated_log_name(&name.to_string_lossy(), log_name)
+        })
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (modified, entry.path())
         })
         .collect();
 
-    // Sort by modification time (newest first)
-    rotated_logs.sort_by_key(|entry| {
-        entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-    rotated_logs.reverse();
+    // Sort by cached modification time (newest first; deterministic path tie-breaker)
+    // so sorting does not repeat metadata syscalls for every comparison.
+    rotated_logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     // Remove logs beyond MAX_ROTATED_LOGS
-    for log_to_remove in rotated_logs.iter().skip(MAX_ROTATED_LOGS) {
-        fs::remove_file(log_to_remove.path())?;
+    for (_, path) in rotated_logs.iter().skip(MAX_ROTATED_LOGS) {
+        fs::remove_file(path)?;
     }
 
     Ok(())
@@ -86,8 +94,6 @@ pub fn setup_logging() -> Result<(), fern::InitError> {
     let aw_debug = std::env::var("AW_DEBUG").is_ok();
 
     let log_path = get_log_path()?;
-    let log_dir = log_path.parent().expect("Failed to get log dir");
-    std::fs::create_dir_all(log_dir)?;
 
     // Configure colors for log levels
     let colors = ColoredLevelConfig::new()
@@ -440,5 +446,58 @@ mod tests {
         assert!(passes("rocket::server", log::Level::Warn, true));
         assert!(passes("aw_tauri_lib", log::Level::Debug, true));
         assert!(passes("aw_server::endpoints", log::Level::Info, true));
+    }
+
+    #[test]
+    fn cleanup_old_logs_prunes_oldest_beyond_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("aw-tauri-cleanup-perf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_with_mtime = |name: &str, offset_secs: u64| {
+            let path = dir.join(name);
+            fs::write(&path, "log").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(offset_secs))
+                .unwrap();
+            path
+        };
+
+        // Active log, unrelated log, and empty-suffix name must never be removed.
+        let active = write_with_mtime("aw-tauri.log", 1);
+        let unrelated = write_with_mtime("other.2026-01-01_00-00-00.log", 2);
+        let empty_suffix = write_with_mtime("aw-tauri..log", 3);
+
+        // Create MAX_ROTATED_LOGS + 2 rotated logs with strictly increasing mtimes.
+        let total = MAX_ROTATED_LOGS + 2;
+        let rotated: Vec<PathBuf> = (0..total)
+            .map(|i| {
+                write_with_mtime(
+                    &format!("aw-tauri.2026-01-{:02}_00-00-00.log", i + 1),
+                    100 + (i as u64) * 10,
+                )
+            })
+            .collect();
+
+        cleanup_old_logs(&dir, "aw-tauri").unwrap();
+
+        assert!(active.exists(), "active log must be kept");
+        assert!(unrelated.exists(), "unrelated log must be kept");
+        assert!(empty_suffix.exists(), "empty-suffix filename must be kept");
+        // The two oldest rotated logs are pruned; the MAX_ROTATED_LOGS newest remain.
+        for old in &rotated[..2] {
+            assert!(!old.exists(), "expected {} to be pruned", old.display());
+        }
+        for recent in &rotated[2..] {
+            assert!(recent.exists(), "expected {} to be kept", recent.display());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
