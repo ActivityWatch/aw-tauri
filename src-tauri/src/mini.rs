@@ -37,7 +37,7 @@ pub fn run() {
     let user_config = crate::get_config();
 
     let (dashboard_url, server_state, aw_config, _) =
-        match crate::prepare_aw_server(user_config, cli_args) {
+        match crate::prepare_aw_server(user_config, cli_args, |_| {}) {
             Ok(server) => server,
             Err(message) => {
                 error!("{}", message);
