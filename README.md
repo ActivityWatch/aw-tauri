@@ -215,7 +215,7 @@ aw-tauri/
 **`lib.rs`** — The core of the application. Sets up:
 - Config loading from TOML (with first-run defaults)
 - aw-server-rust embedded via `build_rocket()` on an async Tauri runtime
-- WebView window navigated to `http://127.0.0.1:{port}/`
+- WebView window navigated to `http://localhost:{port}/`
 - System tray with Open Dashboard / Modules submenu / Start at login / Quit
 - Single-instance enforcement via lockfile watching
 
