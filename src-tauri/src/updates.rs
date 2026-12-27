@@ -176,7 +176,9 @@ struct Busy(&'static AtomicBool);
 
 impl Busy {
     fn begin(flag: &'static AtomicBool) -> Option<Self> {
-        (!flag.swap(true, Ordering::SeqCst)).then_some(Busy(flag))
+        // `then`, not `then_some`: a guard built for a refused attempt would
+        // free the flag when dropped.
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Busy(flag))
     }
 
     /// Stay busy until the app restarts.
@@ -348,10 +350,13 @@ mod tests {
     fn only_one_update_at_a_time() {
         static FLAG: AtomicBool = AtomicBool::new(false);
         let first = Busy::begin(&FLAG).expect("free at first");
+        // Twice: a refused attempt must not free the flag for the next one.
+        assert!(Busy::begin(&FLAG).is_none());
         assert!(Busy::begin(&FLAG).is_none());
         drop(first);
         // An installed update waits for the restart; nothing may replace it.
         Busy::begin(&FLAG).expect("free again").keep();
+        assert!(Busy::begin(&FLAG).is_none());
         assert!(Busy::begin(&FLAG).is_none());
     }
 }
