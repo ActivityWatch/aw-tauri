@@ -27,7 +27,7 @@ const SAVED_PORT_FILE: &str = "port-fallback";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
     pub port: u16,
-    /// Set when `port` differs from the requested one: why, for the user.
+    /// Set when the port is not the one clients were last pointed at: why, for the user.
     pub notice: Option<String>,
 }
 
@@ -107,7 +107,9 @@ pub(crate) fn resolve(
             // A fallback chosen earlier for this port stays in use, whether the port is
             // free again or taken by another program: clients (the browser extension) were
             // pointed at the fallback. Never start beside a live ActivityWatch of this same
-            // profile on it. When something else holds it, only the requested port is left.
+            // profile on it. When something else holds it, only the requested port is left,
+            // and the user is told, because the port changes for this run.
+            let mut notice = None;
             if let Some(port) = saved.filter(|_| !explicit) {
                 match can_bind(port) {
                     Ok(true) => return Ok(Resolved { port, notice: None }),
@@ -117,13 +119,13 @@ pub(crate) fn resolve(
                     _ if same_profile(port) => {
                         return Err(StartupError::activitywatch_running(port))
                     }
-                    _ => {}
+                    _ => notice = Some(saved_unavailable_text(port, requested)),
                 }
             }
             return if free {
                 Ok(Resolved {
                     port: requested,
-                    notice: None,
+                    notice,
                 })
             } else {
                 Err(StartupError::port_conflict(requested))
@@ -180,6 +182,13 @@ pub(crate) fn resolve(
 fn notice_text(requested: u16, port: u16) -> String {
     format!(
         "The operating system does not allow port {requested}, so ActivityWatch is using port {port} instead. \
+         Open http://localhost:{port} for the web UI. The browser extension needs this port too."
+    )
+}
+
+fn saved_unavailable_text(saved: u16, port: u16) -> String {
+    format!(
+        "Port {saved}, which ActivityWatch used before, is not available, so it is using port {port} this time. \
          Open http://localhost:{port} for the web UI. The browser extension needs this port too."
     )
 }
@@ -317,7 +326,16 @@ mod tests {
             in_use: [5611].into(),
             ..Default::default()
         };
-        assert_eq!(run(&held, 5600, false, Some(5611)).0.unwrap().port, 5600);
+        let (r, saved) = run(&held, 5600, false, Some(5611));
+        let r = r.unwrap();
+        assert_eq!(r.port, 5600);
+        // The port changes for this run, so the user hears about it.
+        let notice = r.notice.unwrap();
+        assert!(
+            notice.contains("5611") && notice.contains("localhost:5600"),
+            "{notice}"
+        );
+        assert!(saved.is_empty());
     }
 
     #[test]
@@ -618,7 +636,8 @@ mod tests {
         };
         let (r, saved) = run(&os, 5600, false, Some(5611));
         let r = r.unwrap();
-        assert_eq!((r.port, r.notice), (5600, None));
+        assert_eq!(r.port, 5600);
+        assert!(r.notice.unwrap().contains("localhost:5600"));
         assert!(saved.is_empty());
     }
 
