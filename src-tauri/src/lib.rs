@@ -617,11 +617,13 @@ fn dialog_text(text: String) -> String {
 
 /// The dashboard URL names the address the server listens on. `localhost` resolves to `::1`
 /// first, which an IPv4 server leaves free: another user of the computer could listen there,
-/// show their own page and receive the token.
+/// show their own page and receive the token. The same goes for `127.0.0.1` if the server is
+/// set to one other address.
 fn build_dashboard_url(address: &str, port: u16, api_key: Option<&str>) -> Url {
     let host = match address.parse() {
-        Ok(IpAddr::V6(_)) => "localhost",
-        _ => "127.0.0.1",
+        Ok(IpAddr::V6(_)) => "localhost".to_string(),
+        Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => ip.to_string(),
+        _ => "127.0.0.1".to_string(),
     };
     let mut url =
         Url::parse(&format!("http://{host}:{port}/")).expect("Failed to parse dashboard url");
@@ -1394,11 +1396,16 @@ fn run_daemon() {
 
     // Spawn Rocket first so it begins binding the port before watchers start
     // connecting — matches the GUI path ordering (spawn then start_manager)
-    let rocket_handle = rt.spawn(build_rocket(server_state, aw_config).launch());
+    let (bound_tx, bound_rx) = mpsc::channel();
+    let rocket_handle = rt.spawn(run_server(server_state, aw_config, bound_tx));
 
-    // Start module manager after Rocket is already starting up.
+    // Start module manager once the server is listening.
     // Pass the CLI-computed port so --testing and --port are respected.
-    let manager_state = manager::start_manager_with_notify(port, daemon_notify_enabled);
+    let manager_state = if wait_for_listening(&bound_rx, LISTEN_TIMEOUT) == ListenWait::Failed {
+        manager::idle_manager(port)
+    } else {
+        manager::start_manager_with_notify(port, daemon_notify_enabled)
+    };
 
     // Wait for server shutdown (Rocket handles SIGINT/SIGTERM cleanly)
     // Use match instead of expect so that stop_modules() always runs —
@@ -1547,6 +1554,9 @@ async fn run_server(
     rocket.launch().await.map(|_| ())
 }
 
+/// How long startup waits for the server to listen before it goes on without knowing.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Result of waiting for the server to bind its listener.
 #[derive(Debug, PartialEq, Eq)]
 enum ListenWait {
@@ -1565,9 +1575,7 @@ fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWa
             ListenWait::Failed
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!(
-                "Server did not start listening within {timeout:?}; refreshing an existing login entry, first-run registration waits for the next start"
-            );
+            warn!("Server did not start listening within {timeout:?}");
             ListenWait::TimedOut
         }
     }
@@ -1956,7 +1964,7 @@ pub fn run() {
                 let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
-                let listen_wait = wait_for_listening(&bound_rx, Duration::from_secs(30));
+                let listen_wait = wait_for_listening(&bound_rx, LISTEN_TIMEOUT);
                 match listen_wait {
                     ListenWait::Listening => autostart::sync_from_config(app.handle()),
                     ListenWait::Failed => {}
@@ -3065,6 +3073,7 @@ mod tests {
         for (address, host) in [
             ("127.0.0.1", "127.0.0.1"),
             ("0.0.0.0", "127.0.0.1"),
+            ("192.168.1.10", "192.168.1.10"),
             ("::1", "localhost"),
         ] {
             let url = build_dashboard_url(address, 5600, Some("secret"));
