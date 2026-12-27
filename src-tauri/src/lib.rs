@@ -2316,10 +2316,10 @@ pub fn run() {
 mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
-        default_linux_modules, export_saved_dialog_text, load_existing_config, main_window_url,
-        open_external_with, parse_config_bytes, rejected_launch_message, run_server,
-        update_prompt_body, wait_for_listening, with_installer_update_opt_out,
-        write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
+        default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
+        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
+        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
+        ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2626,11 +2626,11 @@ mod tests {
     fn a_failed_server_start_never_opens_the_dashboard() {
         let dashboard = build_dashboard_url(5600, Some("secret"));
         assert_eq!(
-            main_window_url(&ListenWait::Failed, dashboard.clone()).as_str(),
+            super::main_window_url(&ListenWait::Failed, dashboard.clone()).as_str(),
             "about:blank"
         );
         for wait in [ListenWait::Listening, ListenWait::TimedOut] {
-            assert_eq!(main_window_url(&wait, dashboard.clone()), dashboard);
+            assert_eq!(super::main_window_url(&wait, dashboard.clone()), dashboard);
         }
     }
 
