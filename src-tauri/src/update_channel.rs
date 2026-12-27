@@ -59,14 +59,16 @@ impl UpdateChannel {
     }
 }
 
+/// Whether a build with these endpoints follows the standard stable feed and can
+/// therefore switch to the beta feed.
+pub fn can_switch(configured: &[Url]) -> bool {
+    configured.len() == 1 && configured[0].as_str() == STABLE_ENDPOINT
+}
+
 /// Endpoints to override the configured ones with, or `None` to keep the
 /// build's configuration.
 pub fn endpoint_override(configured: &[Url], channel: UpdateChannel) -> Option<Vec<Url>> {
-    if channel != UpdateChannel::Beta {
-        return None;
-    }
-    let is_standard = configured.len() == 1 && configured[0].as_str() == STABLE_ENDPOINT;
-    if !is_standard {
+    if channel != UpdateChannel::Beta || !can_switch(configured) {
         return None;
     }
     Some(vec![Url::parse(BETA_ENDPOINT).expect("valid beta endpoint")])

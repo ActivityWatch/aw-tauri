@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
 
+use crate::update_channel::UpdateChannel;
 use crate::{autostart, get_config_path, ModuleEntry, UserConfig};
 
 /// Replaces `path` with `contents` atomically: writes a temporary file next to
@@ -94,6 +95,44 @@ pub(crate) fn persist_module_click(name: &str, enabled: bool) {
         ),
         Err(e) => warn!("Could not save autostart change for {name}: {e}"),
     }
+}
+
+/// Saves the update channel chosen in the tray to `[updates] channel`.
+pub(crate) fn persist_update_channel(channel: UpdateChannel) -> Result<(), String> {
+    let _guard = autostart::PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = get_config_path();
+    let source = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read config file {}: {e}", path.display()))?;
+    write_atomic(&path, set_update_channel(&source, channel)?)
+        .map_err(|e| format!("Failed to write config file {}: {e}", path.display()))
+}
+
+/// Returns `source` with `[updates] channel` set, keeping all other content.
+fn set_update_channel(source: &str, channel: UpdateChannel) -> Result<String, String> {
+    let malformed = |e: String| format!("Config file is malformed, not updating it: {e}");
+    toml::from_str::<UserConfig>(source).map_err(|e| malformed(e.to_string()))?;
+    let mut doc: DocumentMut = source
+        .parse()
+        .map_err(|e: toml_edit::TomlError| malformed(e.to_string()))?;
+    let updates = doc
+        .entry("updates")
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .ok_or_else(|| malformed("updates is not a table".into()))?;
+    let mut value = Value::from(channel.as_str());
+    // Edit in place: `insert` would drop a comment above the key.
+    match updates.get_mut("channel").and_then(Item::as_value_mut) {
+        Some(old) => {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => {
+            updates.insert("channel", Item::Value(value));
+        }
+    }
+    Ok(doc.to_string())
 }
 
 /// Splits whitespace/comment decor at its first newline: the part before it is
@@ -455,7 +494,10 @@ pub(crate) fn set_module_autostart_from(
 
 #[cfg(test)]
 mod tests {
-    use super::{set_module_autostart, set_module_autostart_from, write_atomic};
+    use super::{
+        set_module_autostart, set_module_autostart_from, set_update_channel, write_atomic,
+    };
+    use crate::update_channel::UpdateChannel;
     use crate::{write_formatted_config, AutostartConfig, ModuleEntry, UpdatesConfig, UserConfig};
 
     /// A unique scratch dir under the system temp dir; never the real config dir.
@@ -468,6 +510,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn update_channel_edit_changes_nothing_else() {
+        let base = "port = 5600 # mine\ndiscovery_paths = []\n";
+        // The channel key as written by the app, by hand, and with an unknown value.
+        for (before, after) in [
+            (
+                "[updates]\ncheck = false\n# note\nchannel = \"stable\" # why\nmine = 1\n",
+                "[updates]\ncheck = false\n# note\nchannel = \"beta\" # why\nmine = 1\n",
+            ),
+            (
+                "updates = { channel = \"nightly\", check = false }\n",
+                "updates = { channel = \"beta\", check = false }\n",
+            ),
+            (
+                "[updates]\nauto_download = false\n",
+                "[updates]\nauto_download = false\nchannel = \"beta\"\n",
+            ),
+            ("", "\n[updates]\nchannel = \"beta\"\n"),
+        ] {
+            let edited =
+                set_update_channel(&format!("{base}{before}"), UpdateChannel::Beta).unwrap();
+            assert_eq!(edited, format!("{base}{after}"));
+            let config = toml::from_str::<UserConfig>(&edited).unwrap();
+            assert_eq!(config.updates.channel, UpdateChannel::Beta);
+            let back = set_update_channel(&edited, UpdateChannel::Stable).unwrap();
+            let config = toml::from_str::<UserConfig>(&back).unwrap();
+            assert_eq!(config.updates.channel, UpdateChannel::Stable);
+        }
+    }
+
+    #[test]
+    fn update_channel_edit_refuses_a_malformed_config() {
+        assert!(set_update_channel("port = \n", UpdateChannel::Beta).is_err());
     }
 
     /// A config as written on first run by `write_formatted_config` (Python

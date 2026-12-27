@@ -110,6 +110,9 @@ opt in.
 - `autostart.enabled` — Register for OS autostart on login. Also toggleable at runtime via **Start at login** in the tray menu, which updates the OS registration *and* writes the new value back here. Editing it by hand takes effect on the next launch, in both directions (setting it to `false` removes an already-registered login item)
 - `autostart.minimized` — Start minimized to tray (if `false`, opens dashboard on launch)
 - `autostart.modules` — Modules to start automatically. Each entry can be a string (`"aw-watcher-afk"`) or an object with args (`{ name = "aw-sync", args = "daemon" }`). `aw-sync` is opt-in, not included by default
+- `updates.check` — Look for updates at launch (default: `true`)
+- `updates.auto_download` — Download an update as soon as it is found instead of asking first
+- `updates.channel` — `"stable"` (default) or `"beta"`. With `"beta"` you also get prereleases, and the next stable release when it is newer. Also toggleable via **Receive beta updates** in the tray menu, which takes effect at once. Going back to `"stable"` never downgrades. Builds with their own update feed (research) ignore this setting and don't show the toggle. **About ActivityWatch** in the tray menu shows the version and the channel in use
 - `module_args` — Default args by module name, used when a module is launched from the tray menu or restarted after a crash. Lets you set args for a module *without* adding it to `autostart.modules` (e.g. `aw-watcher-vscode` above is launched manually from the tray, but still gets its args). If a module is listed in both places, the inline args on its `autostart.modules` entry take precedence.
 - Args strings are split on whitespace; use single or double quotes around an arg that contains spaces. On Windows, the argument splitter keeps backslashes as-is. TOML escaping still applies: for example, use `aw-sync = '--sync-dir "C:\Program Files\x"'` under `[module_args]` to keep backslashes literally. Double-quoted TOML strings require backslashes to be doubled. On macOS and Linux, shell rules apply after TOML parsing, and a backslash escapes the next character.
 
@@ -198,6 +201,7 @@ aw-tauri/
 │   │   ├── manager.rs     # Module manager: discovery, lifecycle, crash recovery
 │   │   ├── autostart.rs   # Start-at-login: OS registration kept in sync with config
 │   │   ├── dirs.rs        # Platform-specific directory resolution
+│   │   ├── updates.rs     # Update checks, beta toggle, About dialog
 │   │   ├── profile.rs     # --profile / AW_PROFILE resolution
 │   │   └── logging.rs     # Log setup with fern, rotation at 32 MB
 │   ├── build.rs           # Build script — requires AW_WEBUI_DIR env var
@@ -216,7 +220,7 @@ aw-tauri/
 - Config loading from TOML (with first-run defaults)
 - aw-server-rust embedded via `build_rocket()` on an async Tauri runtime
 - WebView window navigated to `http://localhost:{port}/`
-- System tray with Open Dashboard / Modules submenu / Start at login / Quit
+- System tray with Open Dashboard / Modules submenu / Start at login / Receive beta updates / About / Quit
 - Single-instance enforcement via lockfile watching
 
 **`autostart.rs`** — Start-at-login control on top of `tauri-plugin-autostart`:
