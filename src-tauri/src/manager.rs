@@ -423,7 +423,7 @@ static TRAY_MENU_CACHE: Mutex<Option<TrayMenuCache>> = Mutex::new(None);
 
 /// Make a checkmark match `current()`, which another thread may change while `set_checked` waits
 /// for the main thread. Repeats until the value it set is still the current one.
-fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
+pub(crate) fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
     loop {
         let checked = current();
         set_checked(checked);

@@ -32,7 +32,7 @@ fn current_channel() -> UpdateChannel {
     CHOSEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or(get_config().updates.channel)
+        .unwrap_or_else(|| get_config().updates.channel)
 }
 
 /// Why no update check runs, or `None` if checks are on.
@@ -85,9 +85,15 @@ fn sync_beta_item() {
     // may itself be waiting for this lock to rebuild the menu.
     let item = BETA_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(item) = item {
-        if let Err(e) = item.set_checked(current_channel() == UpdateChannel::Beta) {
-            warn!("Failed to update the beta updates tray checkmark: {e}");
-        }
+        // The channel can change while `set_checked` waits for the main thread.
+        crate::manager::sync_checked(
+            || current_channel() == UpdateChannel::Beta,
+            |checked| {
+                if let Err(e) = item.set_checked(checked) {
+                    warn!("Failed to update the beta updates tray checkmark: {e}");
+                }
+            },
+        );
     }
 }
 
