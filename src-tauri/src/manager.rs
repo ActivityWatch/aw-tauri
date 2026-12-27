@@ -50,6 +50,15 @@ use tauri_plugin_notification::NotificationExt;
 /// How long a module must run before a crash no longer counts toward the restart limit.
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 
+/// What a [`ModuleMessage::Stopped`] is about.
+#[derive(Debug)]
+enum Ended {
+    /// The process with this pid exited.
+    Process(u32),
+    /// The start with this [`Module::generation`] got no process; `output.stderr` says why.
+    FailedStart(u64),
+}
+
 #[derive(Debug)]
 enum ModuleMessage {
     Started {
@@ -59,8 +68,7 @@ enum ModuleMessage {
     },
     Stopped {
         name: String,
-        /// `None` if the process could not be started at all; `output.stderr` then says why.
-        pid: Option<u32>,
+        ended: Ended,
         output: std::process::Output,
     },
     Init {},
@@ -272,15 +280,21 @@ impl ManagerState {
         }
     }
 
-    /// Decides what follows when the process for `name` could not be started, for example because
-    /// an upgrade is just replacing its file. It counts like a crash, so the remaining tries
-    /// follow. A copy that runs by now comes from a later start and makes this failure stale.
-    fn plan_for_failed_start(&self, name: &str) -> RestartPlan {
-        if self.modules.get(name).is_some_and(|m| m.pid.is_some()) {
-            RestartPlan::Skip
-        } else {
-            self.plan_restart(name)
+    /// Decides what follows when a start of `name` got no process, for example because an upgrade
+    /// is just replacing its file. It counts like a crash, so the remaining tries follow. If
+    /// another start was requested since, the failure is stale and that start decides.
+    fn plan_for_failed_start(&mut self, name: &str, generation: u64) -> RestartPlan {
+        let Some(module) = self.modules.get_mut(name) else {
+            return RestartPlan::Skip;
+        };
+        if module.generation != generation {
+            return RestartPlan::Skip;
         }
+        // Still set if this was aw-notify's fallback: its first process has exited by now.
+        if module.pid.take().is_some() {
+            module.run_state = Some(false);
+        }
+        self.plan_restart(name)
     }
 
     /// What to do after `name` exited without our having asked it to stop. The exit status
@@ -322,6 +336,7 @@ impl ManagerState {
                     module.path.clone(),
                     effective_args,
                     self.server_port,
+                    module.generation,
                     self.tx.clone(),
                 );
             } else {
@@ -990,7 +1005,11 @@ fn handle(
                         recovered = Some(name);
                     }
                 }
-                ModuleMessage::Stopped { name, pid, output } => {
+                ModuleMessage::Stopped {
+                    name,
+                    ended,
+                    output,
+                } => {
                     let name_clone = name.clone();
                     // Exit status only changes how loudly we log. Whether to restart depends
                     // on whether a stop was requested (see `ManagerState::plan_restart`).
@@ -1000,9 +1019,11 @@ fn handle(
                         // Restart path logs up to 3 attempt lines; keep this at debug to avoid spam.
                         debug!("Module {name} exited with error status");
                     }
-                    let plan = match pid {
-                        Some(pid) => state_guard.plan_for_exit(&name, pid),
-                        None => state_guard.plan_for_failed_start(&name),
+                    let plan = match ended {
+                        Ended::Process(pid) => state_guard.plan_for_exit(&name, pid),
+                        Ended::FailedStart(generation) => {
+                            state_guard.plan_for_failed_start(&name, generation)
+                        }
                     };
                     if plan != RestartPlan::Skip {
                         let exited_zero = output.status.success();
@@ -1125,16 +1146,17 @@ fn start_module_thread(
     path: PathBuf,
     custom_args: Option<Vec<String>>,
     server_port: u16,
+    generation: u64,
     tx: Sender<ModuleMessage>,
 ) {
     // Special handling for aw-notify module
     if name == "aw-notify" {
         info!("Using special aw-notify handler for module: {name}");
-        start_notify_module_thread(name, path, custom_args, server_port, tx);
+        start_notify_module_thread(name, path, custom_args, server_port, generation, tx);
         return;
     }
 
-    start_generic_module_thread(name, path, custom_args, server_port, tx);
+    start_generic_module_thread(name, path, custom_args, server_port, generation, tx);
 }
 
 /// Reach the server on this computer although a proxy is set.
@@ -1182,6 +1204,7 @@ fn start_generic_module_thread(
     path: PathBuf,
     custom_args: Option<Vec<String>>,
     server_port: u16,
+    generation: u64,
     tx: Sender<ModuleMessage>,
 ) {
     thread::spawn(move || {
@@ -1225,7 +1248,7 @@ fn start_generic_module_thread(
                         CloseHandle(handle);
                     }
                 }
-                report_failed_start(name, &e, &tx);
+                report_failed_start(name, generation, &e, &tx);
                 return;
             }
         };
@@ -1282,7 +1305,7 @@ fn start_generic_module_thread(
         // Send the process output to the manager
         tx.send(ModuleMessage::Stopped {
             name: name.to_string(),
-            pid: Some(child_pid),
+            ended: Ended::Process(child_pid),
             output,
         })
         .expect("Failed to send module stopped message");
@@ -1315,6 +1338,7 @@ fn start_notify_module_thread(
     path: PathBuf,
     custom_args: Option<Vec<String>>,
     server_port: u16,
+    generation: u64,
     tx: Sender<ModuleMessage>,
 ) {
     thread::spawn(move || {
@@ -1371,7 +1395,7 @@ fn start_notify_module_thread(
                         CloseHandle(handle);
                     }
                 }
-                report_failed_start(name, &e, &tx);
+                report_failed_start(name, generation, &e, &tx);
                 return;
             }
         };
@@ -1472,7 +1496,7 @@ fn start_notify_module_thread(
                     }
                 }
                 // Fallback to generic module handler
-                start_generic_module_thread(name, path, custom_args, server_port, tx);
+                start_generic_module_thread(name, path, custom_args, server_port, generation, tx);
                 return;
             }
         }
@@ -1488,7 +1512,7 @@ fn start_notify_module_thread(
         // Send the process output to the manager
         tx.send(ModuleMessage::Stopped {
             name: name.to_string(),
-            pid: Some(child_pid),
+            ended: Ended::Process(child_pid),
             output,
         })
         .expect("Failed to send module stopped message");
@@ -1497,7 +1521,12 @@ fn start_notify_module_thread(
 
 /// Tells the manager that a module's process could not be started, so that it tries again or says
 /// that the module was left stopped.
-fn report_failed_start(name: String, error: &std::io::Error, tx: &Sender<ModuleMessage>) {
+fn report_failed_start(
+    name: String,
+    generation: u64,
+    error: &std::io::Error,
+    tx: &Sender<ModuleMessage>,
+) {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
@@ -1511,7 +1540,7 @@ fn report_failed_start(name: String, error: &std::io::Error, tx: &Sender<ModuleM
     };
     tx.send(ModuleMessage::Stopped {
         name,
-        pid: None,
+        ended: Ended::FailedStart(generation),
         output,
     })
     .expect("Failed to send module stopped message");
@@ -2241,12 +2270,14 @@ mod tests {
     fn run_generic_module(script: &str) -> (u32, std::process::Output) {
         let (tx, rx) = channel();
         let args = vec!["-c".to_string(), script.to_string()];
-        start_generic_module_thread("sh".into(), "/bin/sh".into(), Some(args), 5600, tx);
+        start_generic_module_thread("sh".into(), "/bin/sh".into(), Some(args), 5600, 1, tx);
         loop {
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(ModuleMessage::Stopped { pid, output, .. }) => {
-                    return (pid.expect("module was not started"), output)
-                }
+                Ok(ModuleMessage::Stopped {
+                    ended: Ended::Process(pid),
+                    output,
+                    ..
+                }) => return (pid, output),
                 Ok(_) => continue,
                 Err(e) => panic!("module never stopped: {e}"),
             }
@@ -2260,33 +2291,40 @@ mod tests {
         for start in [start_generic_module_thread, start_notify_module_thread] {
             let (tx, rx) = channel();
             let missing = env::temp_dir().join("aw-tauri-no-such-module");
-            start("mod".into(), missing, None, 5600, tx);
+            start("mod".into(), missing, None, 5600, 1, tx);
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(ModuleMessage::Stopped { pid: None, .. }) => {}
+                Ok(ModuleMessage::Stopped {
+                    ended: Ended::FailedStart(1),
+                    ..
+                }) => {}
                 other => panic!("the failed start was not reported: {other:?}"),
             }
         }
 
+        // aw-notify's fallback failed: the tracked process is the first one, which is gone.
         let mut state = state_with_module("mod", 1, None);
-        // Running again from a later start: the failure is stale.
-        assert_eq!(state.plan_for_failed_start("mod"), RestartPlan::Skip);
-        state.modules.get_mut("mod").unwrap().pid = None;
         assert_eq!(
-            state.plan_for_failed_start("mod"),
+            state.plan_for_failed_start("mod", 1),
             RestartPlan::Retry {
                 delay_secs: 4,
                 restart_count: 1,
                 generation: 1,
             }
         );
+        assert!(!state.is_module_running("mod"));
+
         state.modules.get_mut("mod").unwrap().restart_count = MAX_AUTO_RESTARTS;
         assert_eq!(
-            state.plan_for_failed_start("mod"),
+            state.plan_for_failed_start("mod", 1),
             RestartPlan::GiveUp { generation: 1 }
         );
+
+        // Started again by the user before the failure was handled.
+        state.modules.get_mut("mod").unwrap().generation = 2;
+        assert_eq!(state.plan_for_failed_start("mod", 1), RestartPlan::Skip);
         // Stopped by the user meanwhile.
         state.modules.get_mut("mod").unwrap().pending_shutdown = true;
-        assert_eq!(state.plan_for_failed_start("mod"), RestartPlan::Skip);
+        assert_eq!(state.plan_for_failed_start("mod", 2), RestartPlan::Skip);
     }
 
     /// Starting modules concurrently must not leak one module's output pipes into another:
@@ -2302,6 +2340,7 @@ mod tests {
                 "/bin/sh".into(),
                 Some(args),
                 5600,
+                1,
                 tx.clone(),
             );
         };
