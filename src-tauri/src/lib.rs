@@ -1583,11 +1583,11 @@ fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWa
 }
 
 /// Permissions for a dashboard at the server's own address. The bundled
-/// `remote-external-links` capability covers only `127.0.0.1` and `localhost`, and a wildcard
+/// `remote-external-links` capability covers only `127.0.0.1`, and a wildcard
 /// host there would give the same commands to every other server.
 fn dashboard_capability(dashboard_url: &Url) -> Option<String> {
     let host = dashboard_url.host_str()?;
-    if matches!(host, "127.0.0.1" | "localhost") {
+    if host == "127.0.0.1" {
         return None;
     }
     let mut capability: serde_json::Value =
@@ -2072,15 +2072,15 @@ pub fn run() {
                         // javascript: pseudo-links are not real navigation targets; let
                         // the page's own handlers run instead of handing them to the OS opener.
                         if (el.protocol === 'javascript:') { return; }
-                        // Only exact local hosts at the dashboard's port stay here. Parsed
+                        // Only the dashboard's own host and port stay here, not localhost,
+                        // which can be another program (see build_dashboard_url). Parsed
                         // hosts, not a URL prefix: localhost.example.com and
                         // localhost@evil.example are external. Parsed port too: no other
                         // local service is reachable from a dashboard link, so a stray
                         // http://localhost:9999/ belongs in the browser.
                         var effectivePort = el.port || (el.protocol === 'https:' ? '443' : '80');
                         var localHttp = (el.protocol === 'http:' || el.protocol === 'https:') &&
-                            (el.hostname === 'localhost' || el.hostname === '127.0.0.1' ||
-                             el.hostname === '__AW_DASHBOARD_HOST__') &&
+                            el.hostname === '__AW_DASHBOARD_HOST__' &&
                             effectivePort === '__AW_DASHBOARD_PORT__';
                         if (!localHttp && el.protocol !== 'tauri:' && el.protocol !== 'about:') {
                             e.preventDefault();
@@ -3113,6 +3113,7 @@ mod tests {
     fn remote_capability_covers_the_dashboard_origin() {
         let capability = include_str!("../capabilities/remote-external-links.json");
         assert!(capability.contains("\"http://127.0.0.1:*/*\""));
+        assert!(!capability.contains("//localhost"));
 
         let own_address =
             |address| super::dashboard_capability(&build_dashboard_url(address, 5600, None));
