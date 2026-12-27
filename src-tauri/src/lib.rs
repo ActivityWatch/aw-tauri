@@ -1426,25 +1426,41 @@ fn run_daemon() {
     }
 }
 
-/// Why the server task ended, or `None` after a normal shutdown.
-fn server_failure<T>(
+const COULD_NOT_START: &str = "ActivityWatch could not start";
+
+/// How the app ends once the server task has: `Ok` with the exit code after a
+/// shutdown somebody asked for, `Err` with a dialog title and the reason if the
+/// server failed.
+fn server_outcome<T>(
     port: u16,
     ended: Result<Result<T, rocket::Error>, impl std::fmt::Debug + std::fmt::Display>,
-) -> Option<server_error::StartupError> {
-    match ended {
+) -> Result<i32, (&'static str, server_error::StartupError)> {
+    use rocket::{error::ErrorKind, futures::FutureExt};
+
+    let error = match ended {
         Ok(Ok(_)) => {
             info!("Server shut down, exiting");
-            None
+            return Ok(0);
         }
-        Ok(Err(e)) => {
-            error!("Server exited with error: {e:?}");
-            Some(server_error::StartupError::from_launch(port, &e))
-        }
+        Ok(Err(e)) => e,
         Err(join_err) => {
             error!("Rocket task panicked: {join_err:?}");
-            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
+            let reason = format!("ActivityWatch server stopped unexpectedly: {join_err}");
+            return Err(("ActivityWatch Error", reason.into()));
         }
-    }
+    };
+    error!("Server exited with error: {error:?}");
+    // Rocket reports every error after launch as `Shutdown`, also when a requested
+    // shutdown only ran out of time with a connection still busy. Waiting for a
+    // click then would hold up a logout.
+    let title = match error.kind() {
+        ErrorKind::Shutdown(server, _) if server.shutdown().now_or_never().is_some() => {
+            return Ok(1);
+        }
+        ErrorKind::Shutdown(..) => "ActivityWatch Error",
+        _ => COULD_NOT_START,
+    };
+    Err((title, server_error::StartupError::from_launch(port, &error)))
 }
 
 /// Show why the server failed in a dialog, and exit once it is dismissed.
@@ -1937,7 +1953,7 @@ pub fn run() {
                             // the process before the dialog ever appeared.
                             show_server_error(
                                 app.handle(),
-                                "ActivityWatch could not start",
+                                COULD_NOT_START,
                                 message,
                             );
                             return Ok(());
@@ -2082,18 +2098,16 @@ pub fn run() {
                 let server_app = app.handle().clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let failure = server_failure(server_port, rocket_handle.await);
+                    let outcome = server_outcome(server_port, rocket_handle.await);
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    match failure {
+                    match outcome {
+                        Ok(code) => server_app.exit(code),
                         // Any failure, not only a taken port: the app must not
                         // vanish without a word.
-                        Some(failure) => {
-                            show_server_error(&server_app, failure.notification_title(), failure)
-                        }
-                        None => server_app.exit(0),
+                        Err((title, failure)) => show_server_error(&server_app, title, failure),
                     }
                 });
 
@@ -2317,7 +2331,7 @@ mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
         default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, run_server, server_failure,
+        parse_config_bytes, rejected_launch_message, run_server, server_outcome,
         update_prompt_body, wait_for_listening, with_installer_update_opt_out,
         write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
     };
@@ -2538,25 +2552,66 @@ mod tests {
     }
 
     #[test]
-    fn every_server_failure_is_explained_and_a_shutdown_is_not() {
+    fn every_server_failure_is_explained() {
         type Ended = Result<Result<(), rocket::Error>, String>;
-        let shutdown: Ended = Ok(Ok(()));
-        assert!(server_failure(5600, shutdown).is_none());
-
         let launch: Ended = Ok(Err(rocket::error::ErrorKind::Io(std::io::Error::other(
             "too many open files",
         ))
         .into()));
+        let (title, failure) = server_outcome(5600, launch).unwrap_err();
+        assert_eq!(title, "ActivityWatch could not start");
+        assert!(failure.to_string().contains("too many open files"));
+
+        // It may have been running for hours: not "could not start".
         let panicked: Ended = Err("task 7 panicked".to_string());
-        for (ended, reason) in [
-            (launch, "too many open files"),
-            (panicked, "task 7 panicked"),
-        ] {
-            let failure = server_failure(5600, ended).expect("must be shown");
-            assert!(failure.to_string().contains(reason), "{failure}");
-            // It may have been running for hours: not "could not start".
-            assert_eq!(failure.notification_title(), "ActivityWatch Error");
-        }
+        let (title, failure) = server_outcome(5600, panicked).unwrap_err();
+        assert_eq!(title, "ActivityWatch Error");
+        assert!(failure.to_string().contains("task 7 panicked"));
+    }
+
+    #[test]
+    fn a_requested_shutdown_never_waits_for_a_dialog() {
+        use rocket::fairing::AdHoc;
+        type Ended<T> = Result<Result<T, rocket::Error>, String>;
+
+        let clean: Ended<()> = Ok(Ok(()));
+        assert_eq!(server_outcome(5600, clean).ok(), Some(0));
+
+        // A request that is still busy when the grace period is over makes
+        // Rocket report the shutdown as failed.
+        let mut config = rocket::Config {
+            port: 0,
+            log_level: rocket::config::LogLevel::Off,
+            ..rocket::Config::debug_default()
+        };
+        config.shutdown.grace = 0;
+        config.shutdown.mercy = 0;
+        let server = rocket::custom(config)
+            .attach(AdHoc::on_liftoff("client", |rocket| {
+                let port = rocket.config().port;
+                Box::pin(async move {
+                    std::thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                        client
+                            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                            .unwrap();
+                        let _ = client.read(&mut [0]);
+                    });
+                })
+            }))
+            .attach(AdHoc::on_request("busy", |request, _| {
+                request.rocket().shutdown().notify();
+                std::thread::sleep(Duration::from_secs(3));
+                Box::pin(async {})
+            }));
+        let ended = rocket::execute(server.launch());
+        assert!(matches!(
+            ended.as_ref().map_err(|e| e.kind()),
+            Err(rocket::error::ErrorKind::Shutdown(..))
+        ));
+        let ended: Ended<_> = Ok(ended);
+        assert_eq!(server_outcome(5600, ended).ok(), Some(1));
     }
 
     #[test]
