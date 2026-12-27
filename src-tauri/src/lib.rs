@@ -1426,18 +1426,39 @@ fn run_daemon() {
     }
 }
 
-/// Show why startup failed in a dialog, and exit once it is dismissed.
+/// Why the server task ended, or `None` after a normal shutdown.
+fn server_failure<T>(
+    port: u16,
+    ended: Result<Result<T, rocket::Error>, impl std::fmt::Debug + std::fmt::Display>,
+) -> Option<server_error::StartupError> {
+    match ended {
+        Ok(Ok(_)) => {
+            info!("Server shut down, exiting");
+            None
+        }
+        Ok(Err(e)) => {
+            error!("Server exited with error: {e:?}");
+            Some(server_error::StartupError::from_launch(port, &e))
+        }
+        Err(join_err) => {
+            error!("Rocket task panicked: {join_err:?}");
+            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
+        }
+    }
+}
+
+/// Show why the server failed in a dialog, and exit once it is dismissed.
 ///
 /// Not a notification: somebody who just started the app must see the reason, and
 /// a notification can be missed or switched off.
-fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+fn show_server_error(app: &AppHandle, title: &str, failure: server_error::StartupError) {
     error!("{failure}");
     let app = app.clone();
     app.clone()
         .dialog()
         .message(dialog_text(failure.to_string()))
         .kind(MessageDialogKind::Error)
-        .title("ActivityWatch could not start")
+        .title(title)
         .show(move |_| app.exit(1));
 }
 
@@ -1914,7 +1935,11 @@ pub fn run() {
                         Err(message) => {
                             // Exit only once the dialog is dismissed. Panicking here killed
                             // the process before the dialog ever appeared.
-                            show_server_error(app.handle(), message);
+                            show_server_error(
+                                app.handle(),
+                                "ActivityWatch could not start",
+                                message,
+                            );
                             return Ok(());
                         }
                     };
@@ -2057,32 +2082,18 @@ pub fn run() {
                 let server_app = app.handle().clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let failure = match rocket_handle.await {
-                        Ok(Ok(_)) => {
-                            info!("Server shut down, exiting");
-                            None
-                        }
-                        Ok(Err(e)) => {
-                            error!("Server exited with error: {e:?}");
-                            Some(server_error::StartupError::from_launch(server_port, &e))
-                        }
-                        Err(join_err) => {
-                            error!("Rocket task panicked: {join_err:?}");
-                            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
-                        }
-                    };
+                    let failure = server_failure(server_port, rocket_handle.await);
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    if let Some(failure) = failure {
-                        if failure.is_port_conflict() {
-                            show_server_error(&server_app, failure);
-                        } else {
-                            server_app.exit(1);
+                    match failure {
+                        // Any failure, not only a taken port: the app must not
+                        // vanish without a word.
+                        Some(failure) => {
+                            show_server_error(&server_app, failure.notification_title(), failure)
                         }
-                    } else {
-                        server_app.exit(0);
+                        None => server_app.exit(0),
                     }
                 });
 
@@ -2306,9 +2317,9 @@ mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
         default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
-        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
-        ListenWait, ServerState, UserConfig,
+        parse_config_bytes, rejected_launch_message, run_server, server_failure,
+        update_prompt_body, wait_for_listening, with_installer_update_opt_out,
+        write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2524,6 +2535,28 @@ mod tests {
             Ok(_) => panic!("occupied port was accepted"),
         };
         assert!(error.contains("Quit"), "no recovery advice: {error}");
+    }
+
+    #[test]
+    fn every_server_failure_is_explained_and_a_shutdown_is_not() {
+        type Ended = Result<Result<(), rocket::Error>, String>;
+        let shutdown: Ended = Ok(Ok(()));
+        assert!(server_failure(5600, shutdown).is_none());
+
+        let launch: Ended = Ok(Err(rocket::error::ErrorKind::Io(std::io::Error::other(
+            "too many open files",
+        ))
+        .into()));
+        let panicked: Ended = Err("task 7 panicked".to_string());
+        for (ended, reason) in [
+            (launch, "too many open files"),
+            (panicked, "task 7 panicked"),
+        ] {
+            let failure = server_failure(5600, ended).expect("must be shown");
+            assert!(failure.to_string().contains(reason), "{failure}");
+            // It may have been running for hours: not "could not start".
+            assert_eq!(failure.notification_title(), "ActivityWatch Error");
+        }
     }
 
     #[test]
