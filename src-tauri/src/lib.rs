@@ -1581,6 +1581,23 @@ fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWa
     }
 }
 
+/// Permissions for a dashboard at the server's own address. The bundled
+/// `remote-external-links` capability covers only `127.0.0.1` and `localhost`, and a wildcard
+/// host there would give the same commands to every other server.
+fn dashboard_capability(dashboard_url: &Url) -> Option<String> {
+    let host = dashboard_url.host_str()?;
+    if matches!(host, "127.0.0.1" | "localhost") {
+        return None;
+    }
+    let mut capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/remote-external-links.json"))
+            .expect("the bundled capability is valid JSON");
+    let port = dashboard_url.port_or_known_default()?;
+    capability["identifier"] = "remote-external-links-own-address".into();
+    capability["remote"]["urls"] = serde_json::json!([format!("http://{host}:{port}/*")]);
+    Some(capability.to_string())
+}
+
 /// What the main window loads. If our server failed to start, another program may
 /// have the port: it must not get the dashboard URL, which can carry the API key,
 /// nor show its page in our window. The app then only explains itself and exits.
@@ -1978,6 +1995,10 @@ pub fn run() {
                 let download_destinations = Mutex::new(downloads::Destinations::default());
                 // Compare effective ports: HTTP and HTTPS both omit their default
                 // port from URL.port, but those defaults are different services.
+                let dashboard_host = dashboard_url.host_str().unwrap_or_default().to_string();
+                if let Some(capability) = dashboard_capability(&dashboard_url) {
+                    app.add_capability(capability)?;
+                }
                 let dashboard_port = dashboard_url
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
@@ -2055,7 +2076,8 @@ pub fn run() {
                         // http://localhost:9999/ belongs in the browser.
                         var effectivePort = el.port || (el.protocol === 'https:' ? '443' : '80');
                         var localHttp = (el.protocol === 'http:' || el.protocol === 'https:') &&
-                            (el.hostname === 'localhost' || el.hostname === '127.0.0.1') &&
+                            (el.hostname === 'localhost' || el.hostname === '127.0.0.1' ||
+                             el.hostname === '__AW_DASHBOARD_HOST__') &&
                             effectivePort === '__AW_DASHBOARD_PORT__';
                         if (!localHttp && el.protocol !== 'tauri:' && el.protocol !== 'about:') {
                             e.preventDefault();
@@ -2064,7 +2086,8 @@ pub fn run() {
                         }
                     }, true);
                     "#
-                    .replace("__AW_DASHBOARD_PORT__", &dashboard_port),
+                    .replace("__AW_DASHBOARD_PORT__", &dashboard_port)
+                    .replace("__AW_DASHBOARD_HOST__", &dashboard_host),
                 )
                 .build()
                 .expect("Failed to create main window");
@@ -3086,6 +3109,20 @@ mod tests {
     fn remote_capability_covers_the_dashboard_origin() {
         let capability = include_str!("../capabilities/remote-external-links.json");
         assert!(capability.contains("\"http://127.0.0.1:*/*\""));
+
+        let own_address =
+            |address| super::dashboard_capability(&build_dashboard_url(address, 5600, None));
+        assert_eq!(own_address("127.0.0.1"), None);
+        assert_eq!(own_address("0.0.0.0"), None);
+        assert_eq!(own_address("::1"), None);
+        let own: serde_json::Value =
+            serde_json::from_str(&own_address("192.168.1.10").unwrap()).unwrap();
+        assert_eq!(
+            own["remote"]["urls"],
+            serde_json::json!(["http://192.168.1.10:5600/*"])
+        );
+        let bundled: serde_json::Value = serde_json::from_str(capability).unwrap();
+        assert_eq!(own["permissions"], bundled["permissions"]);
     }
 
     #[test]
