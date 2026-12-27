@@ -233,6 +233,11 @@ pub async fn check_for_updates(handle: AppHandle) {
     }
 }
 
+/// Whether an offer made on `offered` still matches the channel in use.
+fn offer_is_current(offered: UpdateChannel) -> bool {
+    current_channel() == offered
+}
+
 /// Ends an offer made on `channel` that didn't lead to an update. If the channel
 /// was changed meanwhile, that check was skipped, so it runs now.
 fn end_offer(handle: AppHandle, busy: Busy, channel: UpdateChannel) {
@@ -305,6 +310,16 @@ async fn install(
     busy: Busy,
     channel: UpdateChannel,
 ) {
+    // The offer was made on `channel`; if the tray changed it since, this update
+    // is from the wrong feed and must not be installed.
+    if !offer_is_current(channel) {
+        info!(
+            "Discarding the offer of update v{}: the channel changed",
+            update.version
+        );
+        end_offer(handle, busy, channel);
+        return;
+    }
     if crate::download_and_install_update(handle.clone(), update).await {
         busy.keep();
     } else {
@@ -344,6 +359,18 @@ mod tests {
             line(&[], true, UpdateChannel::Beta),
             "Updates: not available in this build"
         );
+    }
+
+    #[test]
+    fn an_offer_from_a_changed_channel_is_not_installed() {
+        // Beta offer open, beta turned off, "Download" clicked: `install` asks
+        // this before downloading. (`install` itself needs a running app.)
+        *CHOSEN.lock().unwrap() = Some(UpdateChannel::Beta);
+        assert!(offer_is_current(UpdateChannel::Beta));
+        *CHOSEN.lock().unwrap() = Some(UpdateChannel::Stable);
+        assert!(!offer_is_current(UpdateChannel::Beta));
+        assert!(offer_is_current(UpdateChannel::Stable));
+        *CHOSEN.lock().unwrap() = None;
     }
 
     #[test]
