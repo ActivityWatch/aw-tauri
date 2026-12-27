@@ -28,6 +28,24 @@ impl StartupError {
         }
     }
 
+    pub(crate) fn database_not_open(path: &str) -> Self {
+        Self::Other(format!(
+            "ActivityWatch can't open its database, so nothing would be recorded:\n\n{path}\n\n\
+             The file may be damaged, another program may be using it, the disk may be full, \
+             or ActivityWatch may not be allowed to open it. \
+             Don't delete it: your history may still be in it. If it is damaged, this page \
+             tells you how to rebuild it:\n\n\
+             https://docs.activitywatch.net/en/latest/faq.html#recovering-a-corrupted-database"
+        ))
+    }
+
+    pub(crate) fn database_write_protected(path: &str) -> Self {
+        Self::Other(format!(
+            "ActivityWatch can't write to its database, so nothing would be recorded:\n\n{path}\n\n\
+             Make the file and its folder writable for your user, then start ActivityWatch again."
+        ))
+    }
+
     pub(crate) fn from_launch(port: u16, error: &rocket::Error) -> Self {
         match error.kind() {
             rocket::error::ErrorKind::Bind(error)

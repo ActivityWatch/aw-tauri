@@ -65,9 +65,7 @@ pub fn run() {
             Err(message) => {
                 error!("{}", message);
                 eprintln!("{}", message);
-                if message.is_port_conflict() {
-                    show_notification("ActivityWatch could not start", &message.to_string());
-                }
+                show_notification("ActivityWatch could not start", &message.to_string());
                 std::process::exit(1);
             }
         };

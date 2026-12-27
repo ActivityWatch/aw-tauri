@@ -433,6 +433,24 @@ fn may_finish_legacy_import(profile: &str, testing: bool) -> bool {
     profile::is_default(profile) && !testing
 }
 
+/// Refuse to run on a database that can't be recorded into: every event would be
+/// lost without a word (aw-server stops for the same two reasons). Returns once the
+/// worker has opened the file, imports included.
+fn check_datastore(
+    ds: &aw_datastore::Datastore,
+    db_path: &str,
+) -> Result<(), server_error::StartupError> {
+    if !ds.wait_until_open() {
+        return Err(server_error::StartupError::database_not_open(db_path));
+    }
+    if ds.is_write_protected() {
+        return Err(server_error::StartupError::database_write_protected(
+            db_path,
+        ));
+    }
+    Ok(())
+}
+
 /// Run python aw-server's database import if [`legacy_import_mode`] says so.
 /// Must run after `aw_server::dirs::db_path` (which does the v0.14.0
 /// migration) and before anything else opens `db_path`: the unforced import
@@ -1345,9 +1363,14 @@ fn run_daemon() {
     };
     legacy_import_if_needed(&db_path, &cli_args.profile, testing);
     let datastore = aw_datastore::Datastore::new(
-        db_path,
+        db_path.clone(),
         may_finish_legacy_import(&cli_args.profile, testing),
     );
+    if let Err(failure) = check_datastore(&datastore, &db_path) {
+        error!("{failure}");
+        eprintln!("{failure}");
+        std::process::exit(1);
+    }
     let daemon_notify_enabled = read_notify_enabled(&datastore);
     // The tray leaves out its support item once the user says they already support us.
     manager::set_supporter(read_supporter(&datastore));
@@ -1490,11 +1513,13 @@ pub(crate) fn prepare_aw_server(
         None
     };
 
+    let datastore = aw_datastore::Datastore::new(
+        db_path.clone(),
+        may_finish_legacy_import(&cli_args.profile, testing),
+    );
+    check_datastore(&datastore, &db_path)?;
     let server_state = ServerState::new(
-        aw_datastore::Datastore::new(
-            db_path.clone(),
-            may_finish_legacy_import(&cli_args.profile, testing),
-        ),
+        datastore,
         aw_server::endpoints::AssetResolver::new(asset_path_opt),
         device_id,
     );
@@ -2524,6 +2549,45 @@ mod tests {
             Ok(_) => panic!("occupied port was accepted"),
         };
         assert!(error.contains("Quit"), "no recovery advice: {error}");
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_recorded_into_stops_the_start() {
+        let dir = std::env::temp_dir().join(format!("aw-tauri-db-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |name: &str| {
+            let path = dir.join(name);
+            let path = path.to_str().unwrap();
+            let ds = aw_datastore::Datastore::new(path.to_string(), false);
+            let result = crate::check_datastore(&ds, path).map_err(|e| e.to_string());
+            ds.close();
+            result
+        };
+
+        assert_eq!(check("new.db"), Ok(()));
+
+        let text = "not a database, but somebody's file\n".repeat(200);
+        std::fs::write(dir.join("damaged.db"), &text).unwrap();
+        let error = check("damaged.db").unwrap_err();
+        assert!(error.contains("damaged.db"), "no path: {error}");
+        assert!(error.contains("https://"), "no way out: {error}");
+        let after = std::fs::read_to_string(dir.join("damaged.db")).unwrap();
+        assert_eq!(after, text, "the file must stay as it was");
+
+        let file = dir.join("new.db");
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+        // root may write to it all the same
+        if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+            let error = check("new.db").unwrap_err();
+            assert!(error.contains("write"), "wrong reason: {error}");
+        }
+        // Windows can't delete a read-only file with the folder
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
