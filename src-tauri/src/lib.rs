@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{create_dir_all, remove_file, OpenOptions};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -615,9 +615,16 @@ fn dialog_text(text: String) -> String {
     }
 }
 
-fn build_dashboard_url(port: u16, api_key: Option<&str>) -> Url {
+/// The dashboard URL names the address the server listens on. `localhost` resolves to `::1`
+/// first, which an IPv4 server leaves free: another user of the computer could listen there,
+/// show their own page and receive the token.
+fn build_dashboard_url(address: &str, port: u16, api_key: Option<&str>) -> Url {
+    let host = match address.parse() {
+        Ok(IpAddr::V6(_)) => "localhost",
+        _ => "127.0.0.1",
+    };
     let mut url =
-        Url::parse(&format!("http://localhost:{port}/")).expect("Failed to parse localhost url");
+        Url::parse(&format!("http://{host}:{port}/")).expect("Failed to parse dashboard url");
 
     if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
         url.query_pairs_mut().append_pair("token", api_key);
@@ -1507,7 +1514,7 @@ pub(crate) fn prepare_aw_server(
     if dashboard_api_key.is_some() {
         info!("Bootstrapping aw-webui API token into dashboard URL");
     }
-    let dashboard_url = build_dashboard_url(port, dashboard_api_key);
+    let dashboard_url = build_dashboard_url(&aw_config.address, port, dashboard_api_key);
     Ok((dashboard_url, server_state, aw_config, db_path))
 }
 
@@ -2053,10 +2060,11 @@ pub fn run() {
                 )
                 .build()
                 .expect("Failed to create main window");
-                let manager_state = manager::start_manager_with_notify(
-                    server_port,
-                    notify_enabled,
-                );
+                let manager_state = if listen_wait == ListenWait::Failed {
+                    manager::idle_manager(server_port)
+                } else {
+                    manager::start_manager_with_notify(server_port, notify_enabled)
+                };
                 app.manage(RestartState {
                     manager: manager_state.clone(),
                     datastore: notify_datastore.clone(),
@@ -2624,7 +2632,7 @@ mod tests {
 
     #[test]
     fn a_failed_server_start_never_opens_the_dashboard() {
-        let dashboard = build_dashboard_url(5600, Some("secret"));
+        let dashboard = build_dashboard_url("127.0.0.1", 5600, Some("secret"));
         assert_eq!(
             super::main_window_url(&ListenWait::Failed, dashboard.clone()).as_str(),
             "about:blank"
@@ -3047,16 +3055,35 @@ mod tests {
     #[test]
     fn build_dashboard_url_omits_token_when_auth_disabled() {
         assert_eq!(
-            build_dashboard_url(5600, None).as_str(),
-            "http://localhost:5600/"
+            build_dashboard_url("127.0.0.1", 5600, None).as_str(),
+            "http://127.0.0.1:5600/"
         );
+    }
+
+    #[test]
+    fn build_dashboard_url_names_an_address_the_server_owns() {
+        for (address, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("::1", "localhost"),
+        ] {
+            let url = build_dashboard_url(address, 5600, Some("secret"));
+            assert_eq!(url.host_str(), Some(host), "{address}");
+        }
+    }
+
+    /// The dashboard's own origin must be able to open external links and set its zoom.
+    #[test]
+    fn remote_capability_covers_the_dashboard_origin() {
+        let capability = include_str!("../capabilities/remote-external-links.json");
+        assert!(capability.contains("\"http://127.0.0.1:*/*\""));
     }
 
     #[test]
     fn build_dashboard_url_ignores_empty_api_keys() {
         assert_eq!(
-            build_dashboard_url(5600, Some("")).as_str(),
-            "http://localhost:5600/"
+            build_dashboard_url("127.0.0.1", 5600, Some("")).as_str(),
+            "http://127.0.0.1:5600/"
         );
     }
 
@@ -3104,8 +3131,8 @@ mod tests {
     #[test]
     fn build_dashboard_url_appends_encoded_token() {
         assert_eq!(
-            build_dashboard_url(5600, Some("secret+ /?=&")).as_str(),
-            "http://localhost:5600/?token=secret%2B+%2F%3F%3D%26"
+            build_dashboard_url("127.0.0.1", 5600, Some("secret+ /?=&")).as_str(),
+            "http://127.0.0.1:5600/?token=secret%2B+%2F%3F%3D%26"
         );
     }
 

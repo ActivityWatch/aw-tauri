@@ -423,13 +423,13 @@ mod log_tests {
 
     #[test]
     fn startup_message_does_not_log_the_api_token() {
-        let url = crate::build_dashboard_url(5600, Some("s3cret-api-key"));
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret-api-key"));
         let message = startup_message(&url);
         assert!(
             !message.contains("s3cret-api-key"),
             "mini-mode startup log line leaks the API token: {message}"
         );
-        assert!(message.contains("http://localhost:5600/"), "{message}");
+        assert!(message.contains("http://127.0.0.1:5600/"), "{message}");
     }
 }
 

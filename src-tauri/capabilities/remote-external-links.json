@@ -3,7 +3,7 @@
   "identifier": "remote-external-links",
   "description": "Allow the embedded localhost dashboard to open external links and adjust its zoom",
   "remote": {
-    "urls": ["http://localhost:*/*"]
+    "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
   },
   "local": false,
   "windows": ["main"],
