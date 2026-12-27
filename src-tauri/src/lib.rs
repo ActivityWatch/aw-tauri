@@ -621,7 +621,8 @@ fn dialog_text(text: String) -> String {
 /// set to one other address.
 fn build_dashboard_url(address: &str, port: u16, api_key: Option<&str>) -> Url {
     let host = match address.parse() {
-        Ok(IpAddr::V6(_)) => "localhost".to_string(),
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() || ip.is_loopback() => "localhost".to_string(),
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
         Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => ip.to_string(),
         _ => "127.0.0.1".to_string(),
     };
@@ -1593,6 +1594,8 @@ fn dashboard_capability(dashboard_url: &Url) -> Option<String> {
         serde_json::from_str(include_str!("../capabilities/remote-external-links.json"))
             .expect("the bundled capability is valid JSON");
     let port = dashboard_url.port_or_known_default()?;
+    // A bare colon starts a named group in a URL pattern.
+    let host = host.replace(':', "\\:");
     capability["identifier"] = "remote-external-links-own-address".into();
     capability["remote"]["urls"] = serde_json::json!([format!("http://{host}:{port}/*")]);
     Some(capability.to_string())
@@ -3098,6 +3101,7 @@ mod tests {
             ("0.0.0.0", "127.0.0.1"),
             ("192.168.1.10", "192.168.1.10"),
             ("::1", "localhost"),
+            ("2001:db8::5", "[2001:db8::5]"),
         ] {
             let url = build_dashboard_url(address, 5600, Some("secret"));
             assert_eq!(url.host_str(), Some(host), "{address}");
@@ -3121,6 +3125,15 @@ mod tests {
             own["remote"]["urls"],
             serde_json::json!(["http://192.168.1.10:5600/*"])
         );
+        for address in ["192.168.1.10", "2001:db8::5"] {
+            let own: serde_json::Value =
+                serde_json::from_str(&own_address(address).unwrap()).unwrap();
+            let pattern: tauri::utils::acl::RemoteUrlPattern =
+                own["remote"]["urls"][0].as_str().unwrap().parse().unwrap();
+            assert!(pattern.test(&build_dashboard_url(address, 5600, Some("secret"))));
+            assert!(!pattern.test(&build_dashboard_url("192.168.1.11", 5600, None)));
+            assert!(!pattern.test(&build_dashboard_url("2001:db8::6", 5600, None)));
+        }
         let bundled: serde_json::Value = serde_json::from_str(capability).unwrap();
         assert_eq!(own["permissions"], bundled["permissions"]);
     }
