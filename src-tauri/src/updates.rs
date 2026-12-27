@@ -216,7 +216,7 @@ pub async fn check_for_updates(handle: AppHandle) {
         }
         match found {
             Ok(Some(update)) => {
-                offer_update(handle, update, busy);
+                offer_update(handle, update, busy, channel);
                 return;
             }
             Ok(None) => info!("App is up to date."),
@@ -231,7 +231,21 @@ pub async fn check_for_updates(handle: AppHandle) {
     }
 }
 
-fn offer_update(handle: AppHandle, update: tauri_plugin_updater::Update, busy: Busy) {
+/// Ends an offer made on `channel` that didn't lead to an update. If the channel
+/// was changed meanwhile, that check was skipped, so it runs now.
+fn end_offer(handle: AppHandle, busy: Busy, channel: UpdateChannel) {
+    drop(busy);
+    if current_channel() != channel {
+        tauri::async_runtime::spawn(check_for_updates(handle));
+    }
+}
+
+fn offer_update(
+    handle: AppHandle,
+    update: tauri_plugin_updater::Update,
+    busy: Busy,
+    channel: UpdateChannel,
+) {
     if get_config().updates.auto_download {
         info!(
             "Update available: {}. Downloading and installing automatically...",
@@ -250,7 +264,7 @@ fn offer_update(handle: AppHandle, update: tauri_plugin_updater::Update, busy: B
             Ok(_) => info!("Update notification sent."),
             Err(e) => warn!("Failed to send update notification: {}", e),
         }
-        tauri::async_runtime::spawn(install(handle, update, busy));
+        tauri::async_runtime::spawn(install(handle, update, busy, channel));
         return;
     }
 
@@ -275,16 +289,24 @@ fn offer_update(handle: AppHandle, update: tauri_plugin_updater::Update, busy: B
                     "User approved download of update v{}. Starting download...",
                     update.version
                 );
-                tauri::async_runtime::spawn(install(app, update, busy));
+                tauri::async_runtime::spawn(install(app, update, busy, channel));
             } else {
                 info!("User declined download of update v{}.", update.version);
+                end_offer(app, busy, channel);
             }
         });
 }
 
-async fn install(handle: AppHandle, update: tauri_plugin_updater::Update, busy: Busy) {
-    if crate::download_and_install_update(handle, update).await {
+async fn install(
+    handle: AppHandle,
+    update: tauri_plugin_updater::Update,
+    busy: Busy,
+    channel: UpdateChannel,
+) {
+    if crate::download_and_install_update(handle.clone(), update).await {
         busy.keep();
+    } else {
+        end_offer(handle, busy, channel);
     }
 }
 
