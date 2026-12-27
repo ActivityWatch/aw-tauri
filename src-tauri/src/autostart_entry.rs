@@ -1104,9 +1104,15 @@ mod tests {
         let private = root.join("private");
         std::fs::create_dir_all(shared.join("aw")).unwrap();
         std::fs::create_dir_all(&private).unwrap();
+        let chmod = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Whatever the umask is. Sticky like /tmp.
+        for dir in [&root, &private, &shared.join("aw")] {
+            chmod(dir, 0o755);
+        }
+        chmod(&shared, 0o1777);
         let before = shared_writable_parent(&private.join("aw-tauri"));
-        // Sticky like /tmp.
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
         std::fs::write(shared.join("aw/aw-tauri"), "").unwrap();
         std::os::unix::fs::symlink(shared.join("aw/aw-tauri"), private.join("link")).unwrap();
 
