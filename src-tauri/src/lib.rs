@@ -621,7 +621,7 @@ fn dialog_text(text: String) -> String {
 /// set to one other address.
 fn build_dashboard_url(address: &str, port: u16, api_key: Option<&str>) -> Url {
     let host = match address.parse() {
-        Ok(IpAddr::V6(ip)) if ip.is_unspecified() || ip.is_loopback() => "localhost".to_string(),
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => "[::1]".to_string(),
         Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
         Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => ip.to_string(),
         _ => "127.0.0.1".to_string(),
@@ -3100,7 +3100,7 @@ mod tests {
             ("127.0.0.1", "127.0.0.1"),
             ("0.0.0.0", "127.0.0.1"),
             ("192.168.1.10", "192.168.1.10"),
-            ("::1", "localhost"),
+            ("::1", "[::1]"),
             ("2001:db8::5", "[2001:db8::5]"),
         ] {
             let url = build_dashboard_url(address, 5600, Some("secret"));
@@ -3118,14 +3118,13 @@ mod tests {
             |address| super::dashboard_capability(&build_dashboard_url(address, 5600, None));
         assert_eq!(own_address("127.0.0.1"), None);
         assert_eq!(own_address("0.0.0.0"), None);
-        assert_eq!(own_address("::1"), None);
         let own: serde_json::Value =
             serde_json::from_str(&own_address("192.168.1.10").unwrap()).unwrap();
         assert_eq!(
             own["remote"]["urls"],
             serde_json::json!(["http://192.168.1.10:5600/*"])
         );
-        for address in ["192.168.1.10", "2001:db8::5"] {
+        for address in ["192.168.1.10", "2001:db8::5", "::1", "::"] {
             let own: serde_json::Value =
                 serde_json::from_str(&own_address(address).unwrap()).unwrap();
             let pattern: tauri::utils::acl::RemoteUrlPattern =
