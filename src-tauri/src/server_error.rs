@@ -69,12 +69,24 @@ impl fmt::Display for StartupError {
 }
 
 fn port_reserved_message(port: u16) -> String {
-    format!(
-        "The operating system does not allow ActivityWatch to use port {port}. \
-         On Windows this usually means Hyper-V or WSL reserved a port range that includes it \
-         (run `netsh interface ipv4 show excludedportrange protocol=tcp` to check). \
-         Start aw-tauri with another port using --port, or reserve {port} for ActivityWatch."
-    )
+    port_reserved_message_for_platform(port, cfg!(windows))
+}
+
+fn port_reserved_message_for_platform(port: u16, is_windows: bool) -> String {
+    if is_windows {
+        format!(
+            "The operating system does not allow ActivityWatch to use port {port}. \
+             On Windows this usually means Hyper-V or WSL reserved a port range that includes it \
+             (run `netsh interface ipv4 show excludedportrange protocol=tcp` to check). \
+             Start aw-tauri with another port using --port, or reserve {port} for ActivityWatch."
+        )
+    } else {
+        format!(
+            "The operating system does not allow ActivityWatch to use port {port}. \
+             This port may be privileged (below 1024) or restricted by local system policy. \
+             Start aw-tauri with an unprivileged port using --port."
+        )
+    }
 }
 
 fn port_conflict_message(port: u16, activitywatch: bool) -> String {
@@ -227,10 +239,35 @@ mod tests {
         let failure = StartupError::from_port_check(5600, &denied);
         assert!(failure.is_port_conflict());
         let message = failure.to_string();
-        assert!(message.contains("5600") && message.contains("excludedportrange"));
+        assert!(message.contains("5600") && message.contains("--port"));
         assert!(!message.contains("os error"));
+        if cfg!(windows) {
+            assert!(message.contains("excludedportrange"));
+        } else {
+            assert!(!message.contains("excludedportrange"));
+            assert!(!message.contains("Hyper-V"));
+            assert!(message.contains("privileged"));
+        }
         let other = std::io::Error::from(std::io::ErrorKind::InvalidInput);
         assert!(!StartupError::from_port_check(5600, &other).is_port_conflict());
+    }
+
+    #[test]
+    fn port_reserved_message_is_platform_specific() {
+        let windows = port_reserved_message_for_platform(5600, true);
+        assert!(windows.contains("5600"));
+        assert!(windows.contains("Hyper-V"));
+        assert!(windows.contains("excludedportrange"));
+        assert!(windows.contains("--port"));
+
+        let unix = port_reserved_message_for_platform(80, false);
+        assert!(unix.contains("80"));
+        assert!(unix.contains("privileged"));
+        assert!(unix.contains("--port"));
+        assert!(!unix.contains("Windows"));
+        assert!(!unix.contains("Hyper-V"));
+        assert!(!unix.contains("netsh"));
+        assert!(!unix.contains("sudo"));
     }
 
     #[test]
