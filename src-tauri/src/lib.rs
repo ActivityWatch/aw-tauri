@@ -2591,6 +2591,8 @@ mod tests {
                     error.contains("can't write"),
                     "{name}, wrong reason: {error}"
                 );
+            } else {
+                eprintln!("SKIPPED: {name} stays writable for this user (root?)");
             }
             // Windows can't delete a read-only file with the folder
             #[allow(clippy::permissions_set_readonly_false)]
