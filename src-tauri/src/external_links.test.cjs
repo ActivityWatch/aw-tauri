@@ -33,7 +33,7 @@ function clickOn(target) {
 }
 const click = (href, download) => clickOn(link('A', href, download));
 // A link inside an SVG: lowercase name, no parsed parts, href is an SVGAnimatedString.
-const svgLink = href => ({ tagName: 'a', href: { baseVal: href }, hasAttribute: () => false });
+const svgLink = (href, download) => ({ tagName: 'a', href: { baseVal: href }, hasAttribute: name => name === 'download' && download !== undefined });
 assert.deepEqual(click(`blob:${DASHBOARD}synthetic`, 'aw-bucket-export.json'), { prevented: false, calls: 0 });
 assert.deepEqual(click(`blob:${DASHBOARD}plain`), { prevented: true, calls: 1 });
 assert.deepEqual(click(DASHBOARD + '#/buckets'), { prevented: false, calls: 0 });
@@ -50,6 +50,7 @@ assert.deepEqual(click('javascript:void(0);'), { prevented: false, calls: 0 });
 assert.deepEqual(clickOn({ tagName: 'text', parentElement: svgLink('https://activitywatch.net/') }), { prevented: true, calls: 1 });
 assert.equal(calls[0].args.url, 'https://activitywatch.net/');
 assert.deepEqual(clickOn(svgLink('#/buckets')), { prevented: false, calls: 0 });
+assert.deepEqual(clickOn(svgLink(`blob:${DASHBOARD}chart`, 'chart.svg')), { prevented: false, calls: 0 });
 assert.deepEqual(clickOn(link('AREA', 'https://activitywatch.net/')), { prevented: true, calls: 1 });
 assert.deepEqual(clickOn(link('AREA', '#/buckets')), { prevented: false, calls: 0 });
 }

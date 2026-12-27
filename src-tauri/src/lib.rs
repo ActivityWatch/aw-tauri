@@ -2189,6 +2189,7 @@ pub fn run() {
                         var el = e.target;
                         while (el && !/^(a|area)$/i.test(el.tagName)) { el = el.parentElement; }
                         if (!el || !el.href) { return; }
+                        var isDownload = el.hasAttribute('download');
                         // A link inside an SVG has no parsed URL; read it through an HTML link.
                         if (typeof el.href !== 'string') {
                             var svgHref = el.href.baseVal;
@@ -2197,7 +2198,7 @@ pub fn run() {
                         }
                         // Blob exports belong to the webview's native download handler,
                         // not the OS URL opener (which cannot resolve webview blob URLs).
-                        if (el.href.startsWith('blob:') && el.hasAttribute('download')) { return; }
+                        if (el.href.startsWith('blob:') && isDownload) { return; }
                         // javascript: pseudo-links are not real navigation targets; let
                         // the page's own handlers run instead of handing them to the OS opener.
                         if (el.protocol === 'javascript:') { return; }
