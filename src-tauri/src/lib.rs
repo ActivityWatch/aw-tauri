@@ -1566,6 +1566,16 @@ fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWa
     }
 }
 
+/// What the main window loads. If our server failed to start, another program may
+/// have the port: it must not get the dashboard URL, which can carry the API key,
+/// nor show its page in our window. The app then only explains itself and exits.
+fn main_window_url(listen_wait: &ListenWait, dashboard_url: Url) -> Url {
+    match listen_wait {
+        ListenWait::Failed => Url::parse("about:blank").expect("about:blank is a valid URL"),
+        ListenWait::Listening | ListenWait::TimedOut => dashboard_url,
+    }
+}
+
 /// Run the lightweight mini mode: tray + server, no Tauri WebView.
 pub fn run_mini() {
     MINI_MODE.set(true).expect("MINI_MODE already set");
@@ -1939,7 +1949,8 @@ pub fn run() {
                 let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
-                match wait_for_listening(&bound_rx, Duration::from_secs(30)) {
+                let listen_wait = wait_for_listening(&bound_rx, Duration::from_secs(30));
+                match listen_wait {
                     ListenWait::Listening => autostart::sync_from_config(app.handle()),
                     ListenWait::Failed => {}
                     ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
@@ -1959,7 +1970,7 @@ pub fn run() {
                 let _main_window = WebviewWindowBuilder::new(
                     app,
                     "main",
-                    tauri::WebviewUrl::External(dashboard_url),
+                    tauri::WebviewUrl::External(main_window_url(&listen_wait, dashboard_url)),
                 )
                 .title(profile::window_title(&cli_args.profile))
                 .inner_size(800.0, 600.0)
@@ -2305,10 +2316,10 @@ pub fn run() {
 mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
-        default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
-        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
-        ListenWait, ServerState, UserConfig,
+        default_linux_modules, export_saved_dialog_text, load_existing_config, main_window_url,
+        open_external_with, parse_config_bytes, rejected_launch_message, run_server,
+        update_prompt_body, wait_for_listening, with_installer_update_opt_out,
+        write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2609,6 +2620,18 @@ mod tests {
         );
         drop(occupied);
         remove_temp_db(&db);
+    }
+
+    #[test]
+    fn a_failed_server_start_never_opens_the_dashboard() {
+        let dashboard = build_dashboard_url(5600, Some("secret"));
+        assert_eq!(
+            main_window_url(&ListenWait::Failed, dashboard.clone()).as_str(),
+            "about:blank"
+        );
+        for wait in [ListenWait::Listening, ListenWait::TimedOut] {
+            assert_eq!(main_window_url(&wait, dashboard.clone()), dashboard);
+        }
     }
 
     /// The other half of the same signal: a server that does bind reports it, so
