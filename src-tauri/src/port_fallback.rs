@@ -144,15 +144,13 @@ pub(crate) fn resolve(
     let candidates = saved
         .into_iter()
         .chain(FALLBACK_PORTS.into_iter().filter(|p| Some(*p) != saved));
+    // Look at every candidate before taking the first free one: this profile's server may
+    // already run on a later one (started with `--port`, or before an earlier one was freed).
+    let mut first_free = None;
     for port in candidates {
         match can_bind(port) {
-            Ok(true) if Some(port) == saved => return Ok(Resolved { port, notice: None }),
             Ok(true) => {
-                remember(port);
-                return Ok(Resolved {
-                    port,
-                    notice: Some(notice_text(requested, port)),
-                });
+                first_free.get_or_insert(port);
             }
             // Same profile on this port is a duplicate and would split the data.
             // A different profile is skipped so both instances can run. An older
@@ -166,7 +164,17 @@ pub(crate) fn resolve(
             Ok(false) | Err(_) => {}
         }
     }
-    Err(StartupError::from_port_check(requested, &refused))
+    match first_free {
+        Some(port) if Some(port) == saved => Ok(Resolved { port, notice: None }),
+        Some(port) => {
+            remember(port);
+            Ok(Resolved {
+                port,
+                notice: Some(notice_text(requested, port)),
+            })
+        }
+        None => Err(StartupError::from_port_check(requested, &refused)),
+    }
 }
 
 fn notice_text(requested: u16, port: u16) -> String {
@@ -398,6 +406,29 @@ mod tests {
             "{message}"
         );
         assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn same_profile_on_a_later_candidate_is_a_duplicate_even_when_an_earlier_one_is_free() {
+        // Started with `--port 15600`, then started normally while 5600 is reserved.
+        let os = Os {
+            refused: [5600].into(),
+            in_use: [15600].into(),
+            aw: [15600].into(),
+            ..Default::default()
+        };
+        for saved_port in [None, Some(5611)] {
+            let (r, saved) = run(&os, 5600, false, saved_port);
+            let message = r.unwrap_err().to_string();
+            assert!(
+                message.contains("already running") && message.contains("15600"),
+                "{message}"
+            );
+            assert!(saved.is_empty());
+        }
+        // Another profile there does not matter: the first free port is used.
+        let r = run_profile(&os, 5600, false, None, "research").0.unwrap();
+        assert_eq!(r.port, 5611);
     }
 
     #[test]
