@@ -440,13 +440,16 @@ fn check_datastore(
     ds: &aw_datastore::Datastore,
     db_path: &str,
 ) -> Result<(), server_error::StartupError> {
-    if !ds.wait_until_open() {
-        return Err(server_error::StartupError::database_not_open(db_path));
-    }
+    let opened = ds.wait_until_open();
+    // Asked first: the worker can also die of a write-protected file, and then
+    // this is the reason to show.
     if ds.is_write_protected() {
         return Err(server_error::StartupError::database_write_protected(
             db_path,
         ));
+    }
+    if !opened {
+        return Err(server_error::StartupError::database_not_open(db_path));
     }
     Ok(())
 }
@@ -2553,8 +2556,7 @@ mod tests {
 
     #[test]
     fn a_database_that_cannot_be_recorded_into_stops_the_start() {
-        let dir = std::env::temp_dir().join(format!("aw-tauri-db-open-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = marker_test_dir("db-open");
         let check = |name: &str| {
             let path = dir.join(name);
             let path = path.to_str().unwrap();
@@ -2574,19 +2576,27 @@ mod tests {
         let after = std::fs::read_to_string(dir.join("damaged.db")).unwrap();
         assert_eq!(after, text, "the file must stay as it was");
 
-        let file = dir.join("new.db");
-        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&file, permissions.clone()).unwrap();
-        // root may write to it all the same
-        if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
-            let error = check("new.db").unwrap_err();
-            assert!(error.contains("write"), "wrong reason: {error}");
+        // The worker survives the first file and dies of the second, where it has
+        // to create the tables.
+        std::fs::write(dir.join("empty.db"), "").unwrap();
+        for name in ["new.db", "empty.db"] {
+            let file = dir.join(name);
+            let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&file, permissions.clone()).unwrap();
+            // root may write to it all the same
+            if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+                let error = check(name).unwrap_err();
+                assert!(
+                    error.contains("can't write"),
+                    "{name}, wrong reason: {error}"
+                );
+            }
+            // Windows can't delete a read-only file with the folder
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&file, permissions).unwrap();
         }
-        // Windows can't delete a read-only file with the folder
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&file, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

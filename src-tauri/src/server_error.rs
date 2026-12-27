@@ -32,7 +32,7 @@ impl StartupError {
         Self::Other(format!(
             "ActivityWatch can't open its database, so nothing would be recorded:\n\n{path}\n\n\
              The file may be damaged, another program may be using it, the disk may be full, \
-             or ActivityWatch may not be allowed to open it. \
+             or ActivityWatch may not be allowed to write to it or its folder. \
              Don't delete it: your history may still be in it. If it is damaged, this page \
              tells you how to rebuild it:\n\n\
              https://docs.activitywatch.net/en/latest/faq.html#recovering-a-corrupted-database"
@@ -42,7 +42,8 @@ impl StartupError {
     pub(crate) fn database_write_protected(path: &str) -> Self {
         Self::Other(format!(
             "ActivityWatch can't write to its database, so nothing would be recorded:\n\n{path}\n\n\
-             Make the file and its folder writable for your user, then start ActivityWatch again."
+             Make the file and its folder writable for your user, then start ActivityWatch again. \
+             If they already are, the disk itself may be mounted read-only."
         ))
     }
 
