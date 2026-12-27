@@ -28,22 +28,26 @@ impl StartupError {
         }
     }
 
+    // Mini mode shows these two as a notification, which may be cut after a few
+    // lines, so what to do comes before the path.
     pub(crate) fn database_not_open(path: &str) -> Self {
         Self::Other(format!(
-            "ActivityWatch can't open its database, so nothing would be recorded:\n\n{path}\n\n\
+            "ActivityWatch can't open its database. \
+             Don't delete the file: your history may still be in it.\n\n{path}\n\n\
+             Nothing would be recorded, so ActivityWatch did not start. \
              The file may be damaged, another program may be using it, the disk may be full, \
              or ActivityWatch may not be allowed to write to it or its folder. \
-             Don't delete it: your history may still be in it. If it is damaged, this page \
-             tells you how to rebuild it:\n\n\
+             If it is damaged, this page tells you how to rebuild it:\n\n\
              https://docs.activitywatch.net/en/latest/faq.html#recovering-a-corrupted-database"
         ))
     }
 
     pub(crate) fn database_write_protected(path: &str) -> Self {
         Self::Other(format!(
-            "ActivityWatch can't write to its database, so nothing would be recorded:\n\n{path}\n\n\
-             Make the file and its folder writable for your user, then start ActivityWatch again. \
-             If they already are, the disk itself may be mounted read-only."
+            "ActivityWatch can't write to its database. \
+             Make the file and its folder writable for your user, then start ActivityWatch again.\n\n{path}\n\n\
+             Nothing would be recorded, so ActivityWatch did not start. \
+             If the file and its folder already are writable, the disk itself may be mounted read-only."
         ))
     }
 
