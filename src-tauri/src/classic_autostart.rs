@@ -26,6 +26,10 @@ pub fn take_over(app: &AppHandle) {
     }
 }
 
+const TAKEOVER_MESSAGE: &str =
+    "This app starts at login instead. With both, your time would be counted twice. \
+     To go back, turn off \"Start at login\" in this app, then turn on \"Start at login\" in the classic app.";
+
 fn notify(app: &AppHandle) {
     use tauri_plugin_notification::NotificationExt;
 
@@ -33,10 +37,7 @@ fn notify(app: &AppHandle) {
         .notification()
         .builder()
         .title("The classic ActivityWatch no longer starts at login")
-        .body(
-            "This app starts at login instead. With both, your time would be counted twice. \
-             To go back, turn on \"Start at login\" in the classic app.",
-        )
+        .body(TAKEOVER_MESSAGE)
         .show()
     {
         log::warn!("Failed to show the login entry notification: {e}");
@@ -215,6 +216,14 @@ fn release(_profile: &str) -> Result<bool, String> {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn notification_explains_switching_back_to_shipped_classic_app() {
+        // Shipped aw-qt does not remove this app's entry when enabled. The
+        // notification must describe both switches, not just enabling aw-qt.
+        assert!(TAKEOVER_MESSAGE.contains("turn off \"Start at login\" in this app"));
+        assert!(TAKEOVER_MESSAGE.contains("turn on \"Start at login\" in the classic app"));
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
