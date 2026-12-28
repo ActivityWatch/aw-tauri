@@ -1023,6 +1023,10 @@ fn handle(
                         .get(&name)
                         .is_some_and(|m| m.restart_count > 0 && !m.pending_shutdown);
                     state_guard.started_module(&name, pid, args);
+                    #[cfg(target_os = "linux")]
+                    if name == "aw-awatcher" {
+                        crate::gnome_extension::check_in_background();
+                    }
                     if was_recovery {
                         recovered = Some(name);
                     }

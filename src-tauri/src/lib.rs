@@ -25,6 +25,8 @@ mod autostart_entry;
 mod config_edit;
 mod dirs;
 mod downloads;
+#[cfg(target_os = "linux")]
+mod gnome_extension;
 mod host_env;
 mod logging;
 mod manager;
