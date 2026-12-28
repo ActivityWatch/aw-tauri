@@ -545,6 +545,21 @@ pub(crate) fn write_notify_enabled(ds: &aw_datastore::Datastore, enabled: bool) 
     }
 }
 
+/// Switch off the web UI's own daily release check (the "Check for new releases"
+/// setting), preserving its other fields. Returns `true` once committed.
+fn disable_web_ui_release_check(ds: &aw_datastore::Datastore) -> bool {
+    if let Err(e) = ds.set_json_field_and_commit(
+        "settings.newReleaseCheckData",
+        "isEnabled",
+        serde_json::Value::Bool(false),
+    ) {
+        error!("Failed to switch off the web UI's release check: {:?}", e);
+        false
+    } else {
+        true
+    }
+}
+
 /// Flush the shared worker before exit, without trapping Quit behind another writer.
 pub(crate) fn close_datastore(datastore: &aw_datastore::Datastore) -> bool {
     let datastore = datastore.clone();
@@ -1225,6 +1240,12 @@ fn load_existing_config(path: &Path, malformed: impl FnOnce()) -> UserConfig {
 /// pre-create `config.toml` and skip first-run defaults).
 pub(crate) const INSTALLER_DISABLE_UPDATE_CHECK: &str = "disable-update-check";
 
+/// What the installer marker becomes once `config.toml` holds the opt-out: the web
+/// UI has its own release check, whose setting lives in the server's database, and
+/// that is not open yet. A marker of its own, so a start that fails in between
+/// loses neither half, and the config half is not applied a second time.
+const WEB_UI_OPT_OUT_PENDING: &str = "disable-web-ui-update-check";
+
 /// Honor the installer opt-out marker without replacing a missing config.
 pub(crate) fn with_installer_update_opt_out(
     mut config: UserConfig,
@@ -1244,6 +1265,41 @@ fn remove_installer_marker(marker_path: &Path) {
     }
 }
 
+/// Called once `config.toml` holds the opt-out; see [`WEB_UI_OPT_OUT_PENDING`].
+fn hand_installer_marker_to_web_ui(marker_path: &Path) {
+    let pending = marker_path.with_file_name(WEB_UI_OPT_OUT_PENDING);
+    if let Err(e) = std::fs::rename(marker_path, pending) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            warn!("Failed to rename installer marker {marker_path:?}: {e}");
+        }
+    }
+}
+
+/// Applies the installer opt-out to the web UI's own release check. Must run before
+/// the server listens, so that no page can load with the check still on.
+///
+/// One-shot like the config half: the user can switch the check on again in the web
+/// UI's settings. A failed write keeps the marker for the next start. The original
+/// marker still being there means `config.toml` could not be updated; the choice
+/// holds here too, and that marker stays for the config.
+///
+/// The testing profile shares the config folder but has its own database, so a
+/// `--testing` start honors the marker without using it up.
+fn apply_installer_opt_out_to_web_ui(
+    datastore: &aw_datastore::Datastore,
+    config_path: &Path,
+    testing: bool,
+) {
+    let pending = config_path.with_file_name(WEB_UI_OPT_OUT_PENDING);
+    let marker = config_path.with_file_name(INSTALLER_DISABLE_UPDATE_CHECK);
+    if (pending.is_file() || marker.is_file())
+        && disable_web_ui_release_check(datastore)
+        && !testing
+    {
+        remove_installer_marker(&pending);
+    }
+}
+
 /// Writes the first-run `config.toml`. The installer marker seeds
 /// `updates.check = false` here, and is consumed once that value is
 /// persisted, so later edits to `config.toml` are never overridden by it.
@@ -1256,7 +1312,7 @@ fn write_first_run_config(config_path: &Path, marker_path: &Path) -> UserConfig 
     let config = with_installer_update_opt_out(config, marker_path.is_file());
     create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
     write_formatted_config(&config, config_path).expect("Failed to write config file");
-    remove_installer_marker(marker_path);
+    hand_installer_marker_to_web_ui(marker_path);
     config
 }
 
@@ -1290,7 +1346,7 @@ fn apply_installer_marker_to_existing_config(
         .map(|edited| config_edit::write_atomic(config_path, edited).is_ok())
         .unwrap_or(false);
     if persisted {
-        remove_installer_marker(marker_path);
+        hand_installer_marker_to_web_ui(marker_path);
     } else {
         warn!(
             "Could not persist the installer update opt-out; keeping the marker for the next start"
@@ -1384,6 +1440,7 @@ fn run_daemon() {
         eprintln!("{failure}");
         std::process::exit(1);
     }
+    apply_installer_opt_out_to_web_ui(&datastore, &get_config_path(), testing);
     let daemon_notify_enabled = read_notify_enabled(&datastore);
     // The tray leaves out its support item once the user says they already support us.
     manager::set_supporter(read_supporter(&datastore));
@@ -1573,6 +1630,7 @@ pub(crate) fn prepare_aw_server(
         may_finish_legacy_import(&cli_args.profile, testing),
     );
     check_datastore(&datastore, &db_path)?;
+    apply_installer_opt_out_to_web_ui(&datastore, &get_config_path(), testing);
     let server_state = ServerState::new(
         datastore,
         aw_server::endpoints::AssetResolver::new(asset_path_opt),
@@ -2469,6 +2527,98 @@ mod tests {
             !reloaded.updates.check,
             "opt-out must be persisted in config.toml"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn web_ui_release_check(ds: &aw_datastore::Datastore) -> Option<serde_json::Value> {
+        let stored = ds.get_key_value("settings.newReleaseCheckData").ok()?;
+        Some(serde_json::from_str(&stored).unwrap())
+    }
+
+    #[test]
+    fn installer_opt_out_reaches_the_web_ui_once_even_after_a_failed_start() {
+        let dir = marker_test_dir("web-ui");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(&marker, "").unwrap();
+
+        // The first start writes the config, then fails before opening the database.
+        write_first_run_config(&config_path, &marker);
+        // The next one finds the config, with checks switched on again by hand.
+        let edited = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("check = false", "check = true");
+        std::fs::write(&config_path, edited).unwrap();
+        let loaded = load_existing_config(&config_path, || panic!("config must parse"));
+        let config = apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+        assert!(config.updates.check, "the config half applies only once");
+
+        // A `--testing` start has another database and leaves the marker in place.
+        let testing_ds = aw_datastore::Datastore::new_in_memory(false);
+        super::apply_installer_opt_out_to_web_ui(&testing_ds, &config_path, true);
+        assert_eq!(
+            web_ui_release_check(&testing_ds),
+            Some(serde_json::json!({"isEnabled": false}))
+        );
+        testing_ds.close();
+
+        let ds = aw_datastore::Datastore::new_in_memory(false);
+        ds.set_key_value(
+            "settings.newReleaseCheckData",
+            r#"{"isEnabled":true,"timesChecked":3}"#,
+        )
+        .unwrap();
+        super::apply_installer_opt_out_to_web_ui(&ds, &config_path, false);
+        assert_eq!(
+            web_ui_release_check(&ds),
+            Some(serde_json::json!({"isEnabled": false, "timesChecked": 3}))
+        );
+
+        // Switched on again in the web UI: later starts leave it alone.
+        ds.set_key_value("settings.newReleaseCheckData", r#"{"isEnabled":true}"#)
+            .unwrap();
+        super::apply_installer_opt_out_to_web_ui(&ds, &config_path, false);
+        assert_eq!(
+            web_ui_release_check(&ds),
+            Some(serde_json::json!({"isEnabled": true}))
+        );
+        ds.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_ui_release_check_is_untouched_without_an_installer_opt_out() {
+        let dir = marker_test_dir("web-ui-absent");
+        let config_path = dir.join("config.toml");
+        write_first_run_config(
+            &config_path,
+            &dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK),
+        );
+        let ds = aw_datastore::Datastore::new_in_memory(false);
+        super::apply_installer_opt_out_to_web_ui(&ds, &config_path, false);
+        assert_eq!(web_ui_release_check(&ds), None);
+        ds.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_ui_opt_out_holds_while_the_config_cannot_be_updated() {
+        let dir = marker_test_dir("web-ui-bad-config");
+        let config_path = dir.join("config.toml");
+        let marker = dir.join(super::INSTALLER_DISABLE_UPDATE_CHECK);
+        std::fs::write(&config_path, "port = [broken").unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let loaded = load_existing_config(&config_path, || {});
+        apply_installer_marker_to_existing_config(&config_path, &marker, loaded);
+
+        let ds = aw_datastore::Datastore::new_in_memory(false);
+        super::apply_installer_opt_out_to_web_ui(&ds, &config_path, false);
+        assert_eq!(
+            web_ui_release_check(&ds),
+            Some(serde_json::json!({"isEnabled": false}))
+        );
+        assert!(marker.exists(), "the config half is still due");
+        ds.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
