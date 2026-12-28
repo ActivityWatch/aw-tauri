@@ -48,15 +48,32 @@ fn wait_and_check() -> zbus::Result<bool> {
     let connection = zbus::blocking::connection::Builder::session()?
         .method_timeout(Duration::from_secs(10))
         .build()?;
+    missing_while_unlocked(
+        || extension_missing(&connection),
+        || screen_locked(&connection),
+        || std::thread::sleep(GRACE_PERIOD),
+    )
+}
+
+/// GNOME switches extensions off while the screen is locked, and on again after the
+/// unlocking. So "missing" counts only if the screen was unlocked before the wait and
+/// still is after the call. Otherwise ask again later.
+fn missing_while_unlocked(
+    mut missing: impl FnMut() -> zbus::Result<bool>,
+    mut locked: impl FnMut() -> bool,
+    wait: impl Fn(),
+) -> zbus::Result<bool> {
+    let mut was_locked = locked();
     loop {
-        std::thread::sleep(GRACE_PERIOD);
-        // GNOME switches extensions off while the screen is locked: ask again later
-        if !extension_missing(&connection)? {
+        wait();
+        if !missing()? {
             return Ok(false);
         }
-        if !screen_locked(&connection) {
+        let is_locked = locked();
+        if !was_locked && !is_locked {
             return Ok(true);
         }
+        was_locked = is_locked;
     }
 }
 
@@ -151,5 +168,26 @@ mod tests {
         assert!(!means_missing("org.freedesktop.DBus.Error.ServiceUnknown"));
         // A fault inside the extension
         assert!(!means_missing("org.gnome.gjs.JSError.Error"));
+    }
+
+    #[test]
+    fn missing_counts_only_if_the_screen_stayed_unlocked() {
+        // (locked at each look, missing at each call) -> the verdict
+        let verdict = |locked: &[bool], missing: &[bool]| {
+            let (mut locked, mut missing) = (locked.iter(), missing.iter());
+            let verdict = missing_while_unlocked(
+                || Ok(*missing.next().unwrap()),
+                || *locked.next().unwrap(),
+                || (),
+            );
+            assert!(locked.next().is_none() && missing.next().is_none());
+            verdict.unwrap()
+        };
+        assert!(verdict(&[false, false], &[true]));
+        assert!(!verdict(&[false], &[false]));
+        // Unlocked right after the call: the extension comes back
+        assert!(!verdict(&[true, false], &[true, false]));
+        // Locked in between, and really missing
+        assert!(verdict(&[false, true, false, false], &[true, true, true]));
     }
 }
