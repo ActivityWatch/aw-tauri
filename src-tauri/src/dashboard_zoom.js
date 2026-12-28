@@ -45,9 +45,14 @@
     else if (event.key === '0') set(1);
   });
 
+  // A touchpad sends dozens of events for one swipe. One step per 100 ms keeps
+  // that from ending at 1000%, which would then come back at every start.
+  var lastStep = -Infinity;
   window.addEventListener('wheel', function (event) {
     if (!event.ctrlKey || !event.deltaY) return;
     event.preventDefault();
+    if (event.timeStamp - lastStep < 100) return;
+    lastStep = event.timeStamp;
     set(zoom + (event.deltaY < 0 ? 0.2 : -0.2));
   }, { passive: false });
 })();

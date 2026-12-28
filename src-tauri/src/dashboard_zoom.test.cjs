@@ -7,6 +7,7 @@ const script = fs.readFileSync(__dirname + '/dashboard_zoom.js', 'utf8');
 function open(store, { platform = 'Linux x86_64', broken = false } = {}) {
   const levels = [];
   const on = {};
+  let now = 0;
   const fail = () => { throw new Error('storage is off'); };
   vm.runInNewContext(script, {
     console,
@@ -29,9 +30,10 @@ function open(store, { platform = 'Linux x86_64', broken = false } = {}) {
   return {
     levels,
     key: (key, modifier = 'ctrlKey') => on.keydown({ key, [modifier]: true }),
-    wheel: (deltaY, ctrlKey = true) => {
+    wheel: (deltaY, ctrlKey = true, wait = 200) => {
       let prevented = false;
-      on.wheel({ deltaY, ctrlKey, preventDefault() { prevented = true; } });
+      now += wait;
+      on.wheel({ deltaY, ctrlKey, timeStamp: now, preventDefault() { prevented = true; } });
       return prevented;
     },
   };
@@ -62,6 +64,11 @@ assert.equal(page.wheel(-120, false), false);
 assert.equal(page.wheel(0), false);
 assert.equal(page.wheel(120), true);
 assert.deepEqual(page.levels, [1.2, 1]);
+
+// A touchpad sends a burst of small events for one swipe: 30 in 300 ms are three steps.
+page = open({});
+for (let i = 0; i < 30; i++) assert.equal(page.wheel(-3, true, 10), true);
+assert.deepEqual(page.levels, [1.2, 1.4, 1.6]);
 
 // Command on a Mac, and plain typing never zooms.
 page = open({}, { platform: 'MacIntel' });
