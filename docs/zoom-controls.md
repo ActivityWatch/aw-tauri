@@ -4,11 +4,14 @@ The dashboard supports Ctrl+plus (or Ctrl+equals), Ctrl+minus and Ctrl+0 to
 zoom in, zoom out and reset. Ctrl+mousewheel adjusts zoom too. On macOS,
 keyboard shortcuts use Command instead of Ctrl.
 
-This uses Tauri's built-in WebView zoom. The localhost dashboard gets only
-the additional `core:webview:allow-set-webview-zoom` permission needed by
-Tauri's Linux/macOS shortcut handler, restricted to the `main` window.
+On Linux and macOS the zoom is kept over a reload and a restart.
+`src-tauri/src/dashboard_zoom.js` handles the keys there and stores the level in
+the dashboard's localStorage. The localhost dashboard gets only the additional
+`core:webview:allow-set-webview-zoom` permission needed for this, restricted to
+the `main` window. On Windows, WebView2 handles the keys, and the zoom is back
+at 100% after a restart.
 
-## Linux native verification — 2026-10-22
+## Linux native verification of Tauri's own shortcuts — 2026-10-22
 
 Local source build based on `44b92d458`, locked Tauri 2.11.5 and WebKitGTK,
 800×600 window, synthetic window/AFK events. Xvfb and isolated XDG roots;
@@ -36,8 +39,3 @@ and bypassed `read_notify_enabled`: its second writable datastore stalled
 startup against the pinned server. Neither test-only change is in the repair.
 This verifies the native zoom path, not an unmodified app's startup or a
 published package. Windows/macOS runtime checks remain outstanding.
-
-Tauri's Linux polyfill currently preserves native zoom on reload but resets
-its shortcut counter: after reloading at 140%, the next zoom-in becomes 120%.
-Zoom persistence and this upstream reload behavior need separate follow-up;
-Ctrl+0 restores the counter and zoom to 100%.

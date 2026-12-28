@@ -2047,14 +2047,13 @@ pub fn run() {
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
                     .to_string();
-                let _main_window = WebviewWindowBuilder::new(
+                let main_window = WebviewWindowBuilder::new(
                     app,
                     "main",
                     tauri::WebviewUrl::External(main_window_url(&listen_wait, dashboard_url)),
                 )
                 .title(profile::window_title(&cli_args.profile))
                 .inner_size(800.0, 600.0)
-                .zoom_hotkeys_enabled(true)
                 .visible(false)
                 .on_download(move |webview, event| {
                     match event {
@@ -2132,9 +2131,14 @@ pub fn run() {
                     "#
                     .replace("__AW_DASHBOARD_PORT__", &dashboard_port)
                     .replace("__AW_DASHBOARD_HOST__", &dashboard_host),
-                )
-                .build()
-                .expect("Failed to create main window");
+                );
+                // WebView2 has zoom of its own on Windows, with touchpad pinch.
+                #[cfg(windows)]
+                let main_window = main_window.zoom_hotkeys_enabled(true);
+                #[cfg(not(windows))]
+                let main_window =
+                    main_window.initialization_script(include_str!("dashboard_zoom.js"));
+                main_window.build().expect("Failed to create main window");
                 let manager_state = if listen_wait == ListenWait::Failed {
                     manager::idle_manager(server_port)
                 } else {

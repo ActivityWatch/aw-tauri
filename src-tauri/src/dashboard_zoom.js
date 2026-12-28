@@ -1,0 +1,53 @@
+// Zoom shortcuts for the dashboard on Linux and macOS. Tauri's own script for
+// these keeps the level in a variable, so a restart loses it and a reload makes
+// the next step start from 100%. This one keeps it in the dashboard's localStorage.
+(function () {
+  var KEY = 'aw-tauri-zoom';
+  var isMac = /^Mac/.test(navigator.platform);
+
+  function clamp(level) {
+    // One decimal, so that repeated steps of 0.2 don't drift.
+    return Math.min(Math.max(Math.round(level * 10) / 10, 0.2), 10);
+  }
+
+  function load() {
+    try {
+      return clamp(parseFloat(localStorage.getItem(KEY)) || 1);
+    } catch (e) {
+      return 1;
+    }
+  }
+
+  function apply(level) {
+    window.__TAURI_INTERNALS__
+      .invoke('plugin:webview|set_webview_zoom', { value: level })
+      .catch(function (e) { console.warn('Could not set the zoom', e); });
+  }
+
+  var zoom = load();
+
+  function set(level) {
+    zoom = clamp(level);
+    try {
+      localStorage.setItem(KEY, String(zoom));
+    } catch (e) {
+      // Without storage the zoom still works, until the next start.
+    }
+    apply(zoom);
+  }
+
+  if (zoom !== 1) apply(zoom);
+
+  window.addEventListener('keydown', function (event) {
+    if (!(isMac ? event.metaKey : event.ctrlKey)) return;
+    if (event.key === '-') set(zoom - 0.2);
+    else if (event.key === '=' || event.key === '+') set(zoom + 0.2);
+    else if (event.key === '0') set(1);
+  });
+
+  window.addEventListener('wheel', function (event) {
+    if (!event.ctrlKey || !event.deltaY) return;
+    event.preventDefault();
+    set(zoom + (event.deltaY < 0 ? 0.2 : -0.2));
+  }, { passive: false });
+})();
