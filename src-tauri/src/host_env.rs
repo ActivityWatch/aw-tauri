@@ -101,12 +101,25 @@ fn leave_appimage(command: &mut Command, appdir: &AppDir) {
     }
 }
 
-/// Gives `command` the user's environment if `program` is not part of our
-/// AppImage. The modules we bundle keep ours: they may need its libraries.
-pub fn use_for(command: &mut Command, program: &Path) {
-    if let Some(appdir) = AppDir::own().filter(|appdir| !appdir.contains(program)) {
-        leave_appimage(command, &appdir);
+/// A command for the module at `program`, with the user's environment if it is not
+/// part of our AppImage. The modules we bundle keep ours: they may need its libraries.
+pub fn command(program: &Path) -> Command {
+    match AppDir::own() {
+        Some(appdir) => command_from_appimage(program, &appdir),
+        None => Command::new(program),
     }
+}
+
+fn command_from_appimage(program: &Path, appdir: &AppDir) -> Command {
+    // A relative path was found from our directory, and the child starts in another.
+    let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+    let mut command = Command::new(&program);
+    // Resolved, because `<image>/../aw-custom` is not in the image.
+    let resolved = program.canonicalize().unwrap_or(program);
+    if !appdir.contains(&resolved) {
+        leave_appimage(&mut command, appdir);
+    }
+    command
 }
 
 /// Opens a URL or path with the user's default program, like `open::that_detached`.
@@ -223,6 +236,26 @@ mod tests {
         let known = [&real, &link].map(|dir| appdir.contains(&dir.join("usr/lib")));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(known, [true, true]);
+    }
+
+    #[test]
+    fn a_watcher_found_through_a_relative_path_starts() {
+        // Below the current directory, so that the path leads nowhere from the home directory.
+        let root = PathBuf::from(format!("host-env-test-{}", std::process::id()));
+        let image = root.join("image");
+        std::fs::create_dir_all(&image).unwrap();
+        // A link, not a script: running a file just written can fail with ETXTBSY.
+        std::os::unix::fs::symlink("/bin/sh", root.join("aw-custom")).unwrap();
+        let program = image.join("../aw-custom");
+        let appdir = AppDir::new(std::path::absolute(&image).unwrap());
+
+        let mut command = command_from_appimage(&program, &appdir);
+        let left_the_image = command.get_current_dir().is_some();
+        let status = command.args(["-c", "exit 0"]).status();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(left_the_image);
+        assert!(status.unwrap().success());
     }
 
     #[test]
