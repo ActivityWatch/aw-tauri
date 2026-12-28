@@ -117,6 +117,9 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 
     finish_first_run(&get_config_path());
     info!("Autostart set to {} (config and OS in sync)", enabled);
+    if enabled {
+        crate::classic_autostart::take_over(app);
+    }
     Ok(actual)
 }
 
@@ -343,6 +346,9 @@ pub fn sync_from_config(app: &AppHandle) {
         let read_back_matches = match is_registered(app) {
             Ok(actual) if actual == config_enabled => {
                 info!("Registered for autostart: {config_enabled}");
+                if config_enabled {
+                    crate::classic_autostart::take_over(app);
+                }
                 Some(true)
             }
             Ok(actual) => {

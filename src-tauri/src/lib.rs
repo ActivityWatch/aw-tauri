@@ -22,6 +22,7 @@ use tauri_plugin_updater::UpdaterExt;
 
 mod autostart;
 mod autostart_entry;
+mod classic_autostart;
 mod config_edit;
 mod dirs;
 mod downloads;
