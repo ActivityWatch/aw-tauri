@@ -11,6 +11,11 @@ the dashboard's localStorage. The localhost dashboard gets only the additional
 the `main` window. On Windows, WebView2 handles the keys, and the zoom is back
 at 100% after a restart.
 
+If localStorage is unavailable, cleared or invalid, Linux/macOS start and reload
+at 100% so the displayed zoom and shortcut counter stay in sync. Ctrl+wheel is
+rate-limited to one step per 100 ms. Longer swipes can make several steps, and
+rapid mouse-wheel notches within that interval are combined.
+
 ## Linux native verification of Tauri's own shortcuts — 2026-10-22
 
 Local source build based on `44b92d458`, locked Tauri 2.11.5 and WebKitGTK,

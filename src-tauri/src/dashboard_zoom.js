@@ -36,7 +36,8 @@
     apply(zoom);
   }
 
-  if (zoom !== 1) apply(zoom);
+  // WebKit can retain native zoom on reload even when storage is unavailable.
+  apply(zoom);
 
   window.addEventListener('keydown', function (event) {
     if (!(isMac ? event.metaKey : event.ctrlKey)) return;
@@ -45,8 +46,8 @@
     else if (event.key === '0') set(1);
   });
 
-  // A touchpad sends dozens of events for one swipe. One step per 100 ms keeps
-  // that from ending at 1000%, which would then come back at every start.
+  // A touchpad sends dozens of events for one swipe. Limit the rate to one step
+  // per 100 ms; a longer gesture can still make several steps.
   var lastStep = -Infinity;
   window.addEventListener('wheel', function (event) {
     if (!event.ctrlKey || !event.deltaY) return;
