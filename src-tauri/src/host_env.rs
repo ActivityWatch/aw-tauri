@@ -231,6 +231,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("aw-host-env-{}", std::process::id()));
         let (real, link) = (root.join("real"), root.join("link"));
         std::fs::create_dir_all(&real).unwrap();
+        // The temporary directory can be a link itself.
+        let real = real.canonicalize().unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let appdir = AppDir::new(link.clone());
         let known = [&real, &link].map(|dir| appdir.contains(&dir.join("usr/lib")));
