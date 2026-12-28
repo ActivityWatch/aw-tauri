@@ -119,11 +119,18 @@ fn release_macos(home: &std::path::Path, profile: &str) -> Result<bool, String> 
     let plist = home
         .join("Library/LaunchAgents")
         .join(format!("net.activitywatch.aw-qt{}.plist", suffix(profile)));
-    match std::fs::remove_file(&plist) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{}: {e}", plist.display())),
+    let contents = match std::fs::read(&plist) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other.map_err(|e| format!("{}: {e}", plist.display()))?,
+    };
+    let compact: String = String::from_utf8_lossy(&contents)
+        .split_whitespace()
+        .collect();
+    if compact.contains("<key>Disabled</key><true/>") {
+        return Ok(false);
     }
+    std::fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -306,6 +313,28 @@ mod tests {
         assert!(!entry.exists());
         assert!(research.exists());
         assert_eq!(release_macos(&tmp.0, "default"), Ok(false));
+
+        let off = "<plist><dict>\n<key>Disabled</key>\n\t<true/>\n</dict></plist>";
+        write(&entry, off);
+        assert_eq!(release_macos(&tmp.0, "default"), Ok(false));
+        assert!(entry.exists());
+        write(&entry, &off.replace("true", "false"));
+        assert_eq!(release_macos(&tmp.0, "default"), Ok(true));
+    }
+
+    /// Deletes the test's registry values, also when an assertion fails.
+    #[cfg(windows)]
+    struct RegistryCleanup(Vec<(String, String)>);
+    #[cfg(windows)]
+    impl Drop for RegistryCleanup {
+        fn drop(&mut self) {
+            use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+            for (path, value) in &self.0 {
+                let _ = winreg::RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(path, KEY_SET_VALUE)
+                    .and_then(|key| key.delete_value(value));
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -319,39 +348,43 @@ mod tests {
         let tmp = TempDir::new("windows");
         let name = format!("aw-tauri-test-classic-{}", std::process::id());
         let shortcut = tmp.0.join(format!("{name}.lnk"));
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (run, _) = hkcu.create_subkey(RUN_KEY).expect("Run key");
-        let approved = |kind: &str| {
-            hkcu.create_subkey(format!(r"{EXPLORER_KEY}\StartupApproved\{kind}"))
-                .expect("StartupApproved key")
+        let lnk_name = format!("{name}.lnk");
+        let approved = |kind: &str| format!(r"{EXPLORER_KEY}\StartupApproved\{kind}");
+        let _cleanup = RegistryCleanup(vec![
+            (RUN_KEY.into(), name.clone()),
+            (approved("Run"), name.clone()),
+            (approved("StartupFolder"), lnk_name.clone()),
+        ]);
+        let create = |path: &str| {
+            RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey(path)
+                .expect("create key")
                 .0
         };
-        let lnk_name = format!("{name}.lnk");
-        let entries = [("Run", name.as_str()), ("StartupFolder", lnk_name.as_str())];
-
+        // Task Manager's switch: 3 is off, 2 is on.
+        let switch = |first_byte: u8| {
+            for (kind, value) in [("Run", &name), ("StartupFolder", &lnk_name)] {
+                let mut bytes = vec![0; 12];
+                bytes[0] = first_byte;
+                let vtype = REG_BINARY;
+                create(&approved(kind))
+                    .set_raw_value(value, &RegValue { bytes, vtype })
+                    .expect("set switch");
+            }
+        };
+        let run = create(RUN_KEY);
         run.set_value(&name, &"aw-qt.exe").expect("set Run value");
         write(&shortcut, "lnk");
-        for (kind, value) in entries {
-            let off = RegValue {
-                bytes: vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                vtype: REG_BINARY,
-            };
-            approved(kind)
-                .set_raw_value(value, &off)
-                .expect("switch off");
-        }
-        let while_off = release_windows(&name, Some(&shortcut));
-        let kept = run.get_value::<String, _>(&name).is_ok() && shortcut.exists();
 
-        for (kind, value) in entries {
-            approved(kind).delete_value(value).expect("clean up");
-        }
-        let while_on = release_windows(&name, Some(&shortcut));
-        let gone = run.get_value::<String, _>(&name).is_err() && !shortcut.exists();
-        let _ = run.delete_value(&name);
+        switch(3);
+        assert_eq!(release_windows(&name, Some(&shortcut)), Ok(false));
+        assert!(run.get_value::<String, _>(&name).is_ok());
+        assert!(shortcut.exists());
 
-        assert_eq!((while_off, kept), (Ok(false), true));
-        assert_eq!((while_on, gone), (Ok(true), true));
+        switch(2);
+        assert_eq!(release_windows(&name, Some(&shortcut)), Ok(true));
+        assert!(run.get_value::<String, _>(&name).is_err());
+        assert!(!shortcut.exists());
         assert_eq!(release_windows(&name, Some(&shortcut)), Ok(false));
     }
 }

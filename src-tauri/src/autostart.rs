@@ -200,6 +200,14 @@ fn should_finish_first_run(
     }
 }
 
+/// Whether this app starts at login after a first run whose plugin call returned
+/// `Ok`. As in [`should_finish_first_run`], an OS that can't be read counts as
+/// registered: the first run is over then, so there is no later chance to remove
+/// the classic app's entry.
+fn owns_login_entry(config_enabled: bool, read_back: &Result<bool, String>) -> bool {
+    config_enabled && !matches!(read_back, Ok(false))
+}
+
 fn finish_first_run(config_path: &Path) {
     let marker = first_run_marker(config_path);
     match fs::remove_file(&marker) {
@@ -343,12 +351,13 @@ pub fn sync_from_config(app: &AppHandle) {
         // mismatch is retried once. An unreadable OS (macOS AppleScript) is
         // treated as done so the marker cannot re-register a login item the
         // user then removes.
-        let read_back_matches = match is_registered(app) {
+        let read_back = is_registered(app);
+        if owns_login_entry(config_enabled, &read_back) {
+            crate::classic_autostart::take_over(app);
+        }
+        let read_back_matches = match read_back {
             Ok(actual) if actual == config_enabled => {
                 info!("Registered for autostart: {config_enabled}");
-                if config_enabled {
-                    crate::classic_autostart::take_over(app);
-                }
                 Some(true)
             }
             Ok(actual) => {
@@ -969,8 +978,8 @@ mod tests {
     use super::{
         apply_first_run_defaults, begin_first_run_at, finish_first_run, first_run_marker,
         first_run_marker_of, first_run_mismatch_retried, first_run_pending, is_entry_hidden,
-        migrate_legacy_file_if_owned, patch_autostart_enabled, persist_enabled_at, read_and_patch,
-        should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
+        migrate_legacy_file_if_owned, owns_login_entry, patch_autostart_enabled,
+        persist_enabled_at, read_and_patch, should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
     };
     use std::fs;
 
@@ -1268,6 +1277,15 @@ auto_download = false
         assert!(should_finish_first_run(true, None, false));
         assert!(!should_finish_first_run(true, Some(false), false));
         assert!(should_finish_first_run(true, Some(false), true));
+    }
+
+    #[test]
+    fn first_run_owns_the_login_entry_unless_the_os_denies_it() {
+        assert!(owns_login_entry(true, &Ok(true)));
+        assert!(owns_login_entry(true, &Err("osascript".into())));
+        assert!(!owns_login_entry(true, &Ok(false)));
+        assert!(!owns_login_entry(false, &Ok(false)));
+        assert!(!owns_login_entry(false, &Err("osascript".into())));
     }
 
     #[test]
