@@ -200,12 +200,11 @@ fn should_finish_first_run(
     }
 }
 
-/// Whether this app starts at login after a first run whose plugin call returned
-/// `Ok`. As in [`should_finish_first_run`], an OS that can't be read counts as
-/// registered: the first run is over then, so there is no later chance to remove
-/// the classic app's entry.
+/// Whether the OS confirmed this app starts at login after first-run registration.
+/// Unlike finishing the first run, removing another app's working entry requires
+/// a successful read-back: leave the classic entry alone if the state is unknown.
 fn owns_login_entry(config_enabled: bool, read_back: &Result<bool, String>) -> bool {
-    config_enabled && !matches!(read_back, Ok(false))
+    config_enabled && matches!(read_back, Ok(true))
 }
 
 fn finish_first_run(config_path: &Path) {
@@ -1280,9 +1279,12 @@ auto_download = false
     }
 
     #[test]
-    fn first_run_owns_the_login_entry_unless_the_os_denies_it() {
+    fn first_run_owns_the_login_entry_only_after_os_confirmation() {
         assert!(owns_login_entry(true, &Ok(true)));
-        assert!(owns_login_entry(true, &Err("osascript".into())));
+        assert!(!owns_login_entry(
+            true,
+            &Err("Failed to read autostart state: osascript".into())
+        ));
         assert!(!owns_login_entry(true, &Ok(false)));
         assert!(!owns_login_entry(false, &Ok(false)));
         assert!(!owns_login_entry(false, &Err("osascript".into())));

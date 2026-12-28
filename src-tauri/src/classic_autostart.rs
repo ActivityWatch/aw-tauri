@@ -60,10 +60,13 @@ fn release(profile: &str) -> Result<bool, String> {
     let env_path = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     let config_home = env_path("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
         .ok_or("home directory unavailable")?;
     let system = env_path("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
-    let system: Vec<_> = std::env::split_paths(&system).collect();
+    let system: Vec<_> = std::env::split_paths(&system)
+        .filter(|path| path.is_absolute())
+        .collect();
     release_linux(&config_home, &system, profile)
 }
 
@@ -223,6 +226,48 @@ mod tests {
         // notification must describe both switches, not just enabling aw-qt.
         assert!(TAKEOVER_MESSAGE.contains("turn off \"Start at login\" in this app"));
         assert!(TAKEOVER_MESSAGE.contains("turn on \"Start at login\" in the classic app"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ignores_relative_xdg_paths() {
+        // Run the real environment-reading entry point in a child, so HOME and
+        // the working directory cannot affect other tests or the user's files.
+        if std::env::var_os("AW_TAURI_TEST_RELATIVE_XDG").is_some() {
+            assert!(!release("default").unwrap());
+            assert!(Path::new("relative-home/autostart/aw-qt.desktop").is_file());
+            assert!(Path::new("relative-system/autostart/aw-qt.desktop").is_file());
+            assert!(Path::new("autostart/aw-qt.desktop").is_file());
+            return;
+        }
+        let root = TempDir::new("relative-xdg");
+        std::fs::create_dir_all(root.0.join("home")).unwrap();
+        for dir in ["relative-home", "relative-system", ""] {
+            let autostart = root.0.join(dir).join("autostart");
+            std::fs::create_dir_all(&autostart).unwrap();
+            std::fs::write(
+                autostart.join("aw-qt.desktop"),
+                "[Desktop Entry]\nExec=aw-qt\n",
+            )
+            .unwrap();
+        }
+        // First exercise a relative user directory; then exercise an absolute
+        // user directory with relative/empty system search-path elements.
+        for config_home in [PathBuf::from("relative-home"), root.0.join("home/.config")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "classic_autostart::tests::ignores_relative_xdg_paths",
+                ])
+                .current_dir(&root.0)
+                .env("HOME", root.0.join("home"))
+                .env("XDG_CONFIG_HOME", config_home)
+                .env("XDG_CONFIG_DIRS", ":relative-system")
+                .env("AW_TAURI_TEST_RELATIVE_XDG", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
     }
 
     struct TempDir(PathBuf);
