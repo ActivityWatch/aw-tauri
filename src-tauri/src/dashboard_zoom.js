@@ -12,7 +12,8 @@
 
   function load() {
     try {
-      return clamp(parseFloat(localStorage.getItem(KEY)) || 1);
+      var level = Number(localStorage.getItem(KEY));
+      return Number.isFinite(level) && level > 0 ? clamp(level) : 1;
     } catch (e) {
       return 1;
     }

@@ -113,7 +113,12 @@ page = open({});
 for (let i = 0; i < 9; i++) page.key('-');
 assert.equal(page.levels.at(-1), 0.2);
 assert.deepEqual(open({ 'aw-tauri-zoom': '400' }).levels, [10]);
-assert.deepEqual(open({ 'aw-tauri-zoom': 'x' }).levels, [1]);
+for (const value of ['Infinity', '-Infinity', '1.4garbage', 'NaN', 'x', '', ' ', '0', '-2']) {
+  const corrupt = open({ 'aw-tauri-zoom': value });
+  assert.deepEqual(corrupt.levels, [1], `${JSON.stringify(value)} falls back to 100%`);
+  corrupt.key('=');
+  assert.equal(corrupt.levels.at(-1), 1.2);
+}
 page = open({}, { broken: true });
 page.key('+');
 assert.deepEqual(page.levels, [1, 1.2]);
