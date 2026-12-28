@@ -365,19 +365,19 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
 }
 
 fn open_dashboard(url: &str) {
-    if let Err(e) = open::that_detached(url) {
+    if let Err(e) = crate::host_env::open_detached(url) {
         warn!("Failed to open dashboard: {e}");
     }
 }
 
 fn open_url(url: &str) {
-    if let Err(e) = open::that_detached(url) {
+    if let Err(e) = crate::host_env::open_detached(url) {
         warn!("Failed to open {url}: {e}");
     }
 }
 
 fn open_path(path: &Path) {
-    if let Err(e) = open::that_detached(path) {
+    if let Err(e) = crate::host_env::open_detached(path) {
         warn!("Failed to open path {}: {e}", path.display());
     }
 }
