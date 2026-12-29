@@ -79,10 +79,12 @@ pub fn open(app: &AppHandle) {
                     Ok(false)
                 } else {
                     CLOSE_AFTER_DOWNLOADS.store(false, Ordering::SeqCst);
-                    window
-                        .show()
-                        .and_then(|()| window.set_focus())
-                        .map(|()| true)
+                    window.show().map(|()| {
+                        if let Err(e) = window.set_focus() {
+                            warn!("The dashboard is visible but could not be focused: {e}");
+                        }
+                        true
+                    })
                 };
                 let _ = send.send(result);
             }) {
@@ -91,7 +93,14 @@ pub fn open(app: &AppHandle) {
             }
             match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(true)) => return,
-                Ok(Ok(false)) | Ok(Err(_)) => {
+                Ok(Ok(false)) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(Err(e)) => {
+                    warn!("Failed to show the dashboard window: {e}");
+                    if app.get_webview_window(WINDOW_LABEL).is_some()
+                        && !CLOSING.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
@@ -168,6 +177,11 @@ fn take_pending_close() -> bool {
     close
 }
 
+fn defer_close() {
+    CLOSE_AFTER_DOWNLOADS.store(true, Ordering::SeqCst);
+    CLOSING.store(false, Ordering::SeqCst);
+}
+
 /// Release a hidden dashboard after the last export, unless it was reopened.
 pub fn downloads_finished(app: &AppHandle) {
     if take_pending_close() {
@@ -199,7 +213,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         if SAVING.load(Ordering::SeqCst) > 0 {
             info!("An export is still being saved: hiding the dashboard instead of closing it");
             api.prevent_close();
-            CLOSE_AFTER_DOWNLOADS.store(true, Ordering::SeqCst);
+            defer_close();
             if let Err(e) = window.hide() {
                 warn!("Failed to hide the dashboard window: {e}");
             }
@@ -217,7 +231,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, CLOSING, SAVING};
+    use super::{
+        defer_close, resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, CLOSING, SAVING,
+    };
     use std::sync::atomic::Ordering;
     use tauri::Url;
 
@@ -270,6 +286,16 @@ mod tests {
             "queued close must block a racing show"
         );
         assert!(!take_pending_close());
+        // Another export started before the queued CloseRequested arrived.
+        asked.started();
+        defer_close();
+        assert!(
+            !CLOSING.load(Ordering::SeqCst),
+            "a prevented close must allow reopening"
+        );
+        assert!(!take_pending_close());
+        assert!(asked.finished(true));
+        assert!(take_pending_close());
         CLOSING.store(false, Ordering::SeqCst);
 
         // A refused download does not settle one that is being saved.
