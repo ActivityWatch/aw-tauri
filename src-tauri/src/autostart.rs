@@ -126,9 +126,21 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 /// is cut off (port in use, app closed during a long import). Without the
 /// marker the next start would not count as the first one and would never
 /// register the app. [`finish_first_run`] removes it.
+///
+/// `--testing` creates the config file of the default profile too, so the first
+/// start of the default profile is still to come and gets its marker as well.
 pub fn begin_first_run() {
     if *crate::is_first_run() {
-        let marker = first_run_marker(&get_config_path());
+        begin_first_run_at(&profile::current_profile(), &get_config_path());
+    }
+}
+
+fn begin_first_run_at(profile: &str, config_path: &Path) {
+    let mut markers = vec![first_run_marker_of(profile, config_path)];
+    if profile::is_testing(profile) {
+        markers.push(first_run_marker_of(profile::DEFAULT_PROFILE, config_path));
+    }
+    for marker in markers {
         if let Err(e) = fs::write(&marker, "") {
             warn!("Failed to write {}: {e}", marker.display());
         }
@@ -136,7 +148,17 @@ pub fn begin_first_run() {
 }
 
 fn first_run_marker(config_path: &Path) -> std::path::PathBuf {
-    config_path.with_extension("autostart-pending")
+    first_run_marker_of(&profile::current_profile(), config_path)
+}
+
+/// `testing` shares the config file with the default profile but has its own
+/// login entry, so it needs its own marker. Other profiles have their own file.
+fn first_run_marker_of(profile: &str, config_path: &Path) -> std::path::PathBuf {
+    config_path.with_extension(if profile::is_testing(profile) {
+        "autostart-pending-testing"
+    } else {
+        "autostart-pending"
+    })
 }
 
 /// Written into the pending marker after a verified OS mismatch so the next
@@ -341,12 +363,16 @@ pub fn sync_from_config(app: &AppHandle) {
             finish_first_run(&path);
         }
     } else {
+        finish_first_run(&get_config_path());
+        if profile::is_testing(&profile::current_profile()) {
+            info!("OS autostart is {current} for the testing profile; leaving the shared config");
+            return;
+        }
         // OS wins: persist its state so config stays honest.
         info!(
             "OS autostart is {current} but config says {config_enabled}; \
              updating config to match OS (may have been changed outside the app)",
         );
-        finish_first_run(&get_config_path());
         if let Err(e) = persist_enabled(current) {
             warn!("Failed to persist OS autostart state to config: {e}");
         }
@@ -708,7 +734,13 @@ fn report_failure(app: &AppHandle, message: &str) {
 ///
 /// The file is re-read from disk rather than reusing the config loaded at
 /// startup, so a toggle doesn't revert edits made in the meantime.
+///
+/// `testing` shares the file with the default profile, so its choice is kept in
+/// its login entry only. Written here it would read as the default profile's.
 fn persist_enabled(enabled: bool) -> Result<(), String> {
+    if profile::is_testing(&profile::current_profile()) {
+        return Ok(());
+    }
     let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     persist_enabled_at(&get_config_path(), enabled)
 }
@@ -929,9 +961,10 @@ fn is_dotted_autostart_enabled(trimmed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_first_run_defaults, finish_first_run, first_run_marker, first_run_mismatch_retried,
-        first_run_pending, is_entry_hidden, migrate_legacy_file_if_owned, patch_autostart_enabled,
-        persist_enabled_at, read_and_patch, should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
+        apply_first_run_defaults, begin_first_run_at, finish_first_run, first_run_marker,
+        first_run_marker_of, first_run_mismatch_retried, first_run_pending, is_entry_hidden,
+        migrate_legacy_file_if_owned, patch_autostart_enabled, persist_enabled_at, read_and_patch,
+        should_finish_first_run, FIRST_RUN_MISMATCH_RETRY,
     };
     use std::fs;
 
@@ -1183,6 +1216,26 @@ auto_download = false
         ));
         fs::write(&path, contents).expect("write temp autostart entry");
         path
+    }
+
+    /// Started with `--testing` first, the default profile was never registered for login: the
+    /// config file existed, so its own first start did not count as one.
+    #[test]
+    fn first_start_with_testing_leaves_the_default_profile_due() {
+        let config = write_temp_entry("testing-first-config.toml", "");
+        let testing = first_run_marker_of("testing", &config);
+        let default = first_run_marker_of("default", &config);
+        begin_first_run_at("testing", &config);
+        assert!(testing.exists() && default.exists());
+
+        fs::remove_file(&testing).unwrap(); // the testing start registered
+        assert!(first_run_pending(false, &config));
+        finish_first_run(&config);
+
+        begin_first_run_at("default", &config);
+        assert!(default.exists() && !testing.exists());
+        finish_first_run(&config);
+        fs::remove_file(&config).unwrap();
     }
 
     #[test]
