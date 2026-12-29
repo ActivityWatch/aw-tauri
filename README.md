@@ -304,6 +304,11 @@ If another application owns the server port, aw-tauri shows a dialog that says s
 
 If this happens at login, both apps are set to start. Turn on "Start at login" in the app you want to keep: aw-tauri then removes aw-qt's startup entry of the same profile and shows a notification. An entry you have switched off yourself is left alone. On first start, if aw-tauri cannot confirm its own login entry, it also leaves aw-qt's entry alone rather than risk disabling the only working entry. An aw-qt release that does not do the same for aw-tauri leaves both entries on, so to go back to it, also turn off "Start at login" in aw-tauri.
 
+On macOS, takeover also requires confirmation that the classic entry is allowed
+in System Settings and has no disabled launchd override. If that state cannot
+be read (including on macOS older than 13), its plist is preserved; turn off
+the classic app's "Start at login" setting yourself in that case.
+
 ### Modules not discovered
 
 Check that your watcher binaries are in one of the [discovery paths](#module-discovery-paths) or add a custom path to `discovery_paths` in your config. On Unix, ensure the binaries have execute permission.

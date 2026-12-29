@@ -143,27 +143,105 @@ fn release(profile: &str) -> ReleaseOutcome {
     let Some(home) = dirs::home_dir() else {
         return Err("home directory unavailable".to_string()).into();
     };
-    release_macos(&home, profile).into()
+    release_macos(&home, profile, macos_entry_enabled).into()
 }
 
-/// `launchctl` is not involved: removing the plist takes effect at the next
-/// login, and unloading it would quit a classic app that is running.
+/// Removing the plist takes effect at the next login. Never unload the agent:
+/// that would quit a classic app that is running.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn release_macos(home: &std::path::Path, profile: &str) -> Result<bool, String> {
+fn release_macos(
+    home: &std::path::Path,
+    profile: &str,
+    enabled: impl FnOnce(&std::path::Path, &str) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let label = format!("net.activitywatch.aw-qt{}", suffix(profile));
     let plist = home
         .join("Library/LaunchAgents")
-        .join(format!("net.activitywatch.aw-qt{}.plist", suffix(profile)));
+        .join(format!("{label}.plist"));
     let contents = match std::fs::read(&plist) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         other => other.map_err(|e| format!("{}: {e}", plist.display()))?,
     };
-    let compact: String = String::from_utf8_lossy(&contents)
-        .split_whitespace()
-        .collect();
-    if compact.contains("<key>Disabled</key><true/>") {
+    // Both XML and binary plists are valid. A parse failure must preserve the
+    // entry rather than interpret unreadable state as permission to remove it.
+    let value = plist::Value::from_reader(std::io::Cursor::new(contents))
+        .map_err(|e| format!("{}: {e}", plist.display()))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| format!("{}: expected a plist dictionary", plist.display()))?;
+    if dict.get("Label").and_then(plist::Value::as_string) != Some(label.as_str()) {
+        return Err(format!("{}: unexpected LaunchAgent label", plist.display()));
+    }
+    match dict.get("Disabled") {
+        Some(plist::Value::Boolean(true)) => return Ok(false),
+        Some(plist::Value::Boolean(false)) | None => {}
+        Some(_) => return Err(format!("{}: invalid Disabled value", plist.display())),
+    }
+    if !enabled(&plist, &label)? {
         return Ok(false);
     }
     std::fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+    Ok(true)
+}
+
+/// System Settings stores approval separately from the plist. Query Apple's
+/// legacy-service API as well as launchd's persistent enable/disable override.
+#[cfg(target_os = "macos")]
+fn macos_entry_enabled(path: &std::path::Path, label: &str) -> Result<bool, String> {
+    use objc2::{msg_send, runtime::AnyClass};
+    use objc2_foundation::NSURL;
+
+    #[link(name = "ServiceManagement", kind = "framework")]
+    unsafe extern "C" {}
+
+    // SMAppService arrived in macOS 13. Older systems keep the classic entry:
+    // without an approval query we cannot confirm that it is enabled.
+    let class = AnyClass::get(c"SMAppService").ok_or_else(|| {
+        "SMAppService is unavailable; leaving the classic entry alone".to_string()
+    })?;
+    let url = NSURL::from_file_path(path).ok_or_else(|| "invalid plist path".to_string())?;
+    // SAFETY: documented class method, NSURL argument and NSInteger result.
+    let status: isize = unsafe { msg_send![class, statusForLegacyURL: &*url] };
+    if status != 1 {
+        // SMAppServiceStatusEnabled is 1; approval-required/not-found/unknown
+        // states are not evidence that the agent will start at login.
+        return Ok(false);
+    }
+
+    // SAFETY: getuid has no preconditions and does not change process state.
+    let uid = unsafe { libc::getuid() };
+    let output = std::process::Command::new("/bin/launchctl")
+        .args(["print-disabled", &format!("gui/{uid}")])
+        .output()
+        .map_err(|e| format!("launchctl print-disabled: {e}"))?;
+    if !output.status.success() {
+        return Err("could not read launchd disabled services".to_string());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+    launchd_entry_enabled(text, label)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn launchd_entry_enabled(output: &str, label: &str) -> Result<bool, String> {
+    let body = output
+        .trim()
+        .strip_prefix("disabled services = {")
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| "unrecognized launchctl disabled-services output".to_string())?;
+    let key = format!("\"{label}\"");
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (name, value) = line
+            .split_once(" => ")
+            .ok_or_else(|| "unrecognized launchctl disabled-services entry".to_string())?;
+        if name == key {
+            return match value {
+                "true" | "disabled" => Ok(false),
+                "false" | "enabled" => Ok(true),
+                _ => Err("unrecognized launchctl disabled-services state".to_string()),
+            };
+        }
+    }
+    // No override means the plist's own Disabled value applies (checked above).
     Ok(true)
 }
 
@@ -403,20 +481,127 @@ mod tests {
         let agents = tmp.0.join("Library/LaunchAgents");
         let entry = agents.join("net.activitywatch.aw-qt.plist");
         let research = agents.join("net.activitywatch.aw-qt-research.plist");
-        write(&entry, "<plist/>");
-        write(&research, "<plist/>");
+        let active =
+            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>";
+        write(&entry, active);
+        write(&research, &active.replace("aw-qt", "aw-qt-research"));
 
-        assert_eq!(release_macos(&tmp.0, "default"), Ok(true));
+        let enabled = |_: &Path, _: &str| Ok(true);
+        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(true));
         assert!(!entry.exists());
         assert!(research.exists());
-        assert_eq!(release_macos(&tmp.0, "default"), Ok(false));
+        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(false));
 
-        let off = "<plist><dict>\n<key>Disabled</key>\n\t<true/>\n</dict></plist>";
-        write(&entry, off);
-        assert_eq!(release_macos(&tmp.0, "default"), Ok(false));
+        let off = active.replace("</dict>", "\n<key>Disabled</key>\n\t<true/>\n</dict>");
+        write(&entry, &off);
+        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(false));
         assert!(entry.exists());
         write(&entry, &off.replace("true", "false"));
-        assert_eq!(release_macos(&tmp.0, "default"), Ok(true));
+        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_disabled_binary_plist() {
+        let tmp = TempDir::new("macos-binary");
+        let entry = tmp
+            .0
+            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let mut dict = plist::Dictionary::new();
+        dict.insert("Label".into(), "net.activitywatch.aw-qt".into());
+        dict.insert("Disabled".into(), true.into());
+        plist::Value::Dictionary(dict.clone())
+            .to_file_binary(&entry)
+            .unwrap();
+        let before = std::fs::read(&entry).unwrap();
+        assert_eq!(
+            release_macos(&tmp.0, "default", |_, _| panic!("disabled plist")),
+            Ok(false)
+        );
+        assert_eq!(std::fs::read(&entry).unwrap(), before);
+        dict.insert("Disabled".into(), false.into());
+        plist::Value::Dictionary(dict)
+            .to_file_binary(&entry)
+            .unwrap();
+        assert_eq!(release_macos(&tmp.0, "default", |_, _| Ok(true)), Ok(true));
+        assert!(!entry.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_unapproved_disabled_or_unknown_macos_entry() {
+        let tmp = TempDir::new("macos-approval");
+        let entry = tmp
+            .0
+            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
+        let active =
+            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>";
+        write(&entry, active);
+        assert_eq!(
+            release_macos(&tmp.0, "default", |path, label| {
+                assert_eq!(path, entry);
+                assert_eq!(label, "net.activitywatch.aw-qt");
+                Ok(false)
+            }),
+            Ok(false)
+        );
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
+        assert!(release_macos(&tmp.0, "default", |_, _| Err("unavailable".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
+
+        for invalid in [
+            "not a plist",
+            "<plist><dict><key>Label</key><string>other.agent</string></dict></plist>",
+            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string><key>Disabled</key><string>true</string></dict></plist>",
+        ] {
+            write(&entry, invalid);
+            assert!(release_macos(&tmp.0, "default", |_, _| panic!("invalid plist")).is_err());
+            assert_eq!(std::fs::read_to_string(&entry).unwrap(), invalid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_launchd_override_for_exact_profile() {
+        let label = "net.activitywatch.aw-qt";
+        let disabled = "disabled services = {\n\t\"net.activitywatch.aw-qt\" => true\n}";
+        assert_eq!(launchd_entry_enabled(disabled, label), Ok(false));
+        assert_eq!(
+            launchd_entry_enabled(&disabled.replace("true", "disabled"), label),
+            Ok(false)
+        );
+        assert_eq!(
+            launchd_entry_enabled(&disabled.replace("true", "false"), label),
+            Ok(true)
+        );
+        assert_eq!(
+            launchd_entry_enabled(disabled, "net.activitywatch.aw-qt-research"),
+            Ok(true)
+        );
+        for unknown in ["", "permission denied", "disabled services = {\ninvalid\n}"] {
+            assert!(launchd_entry_enabled(unknown, label).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_approval_query_preserves_an_unregistered_fixture() {
+        let tmp = TempDir::new("macos-native");
+        let entry = tmp
+            .0
+            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
+        write(
+            &entry,
+            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>",
+        );
+        let result = macos_entry_enabled(&entry, "net.activitywatch.aw-qt");
+        if objc2::runtime::AnyClass::get(c"SMAppService").is_some() {
+            assert_eq!(result, Ok(false));
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(entry.exists());
     }
 
     /// Deletes the test's registry values, also when an assertion fails.
