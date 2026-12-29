@@ -2097,10 +2097,11 @@ pub fn run() {
                 // Runs each time the dashboard is opened, see dashboard.rs.
                 dashboard::init(Box::new(move |app| {
                 let download_destinations = download_destinations.clone();
+                let window_downloads = dashboard::Downloads::default();
                 WebviewWindowBuilder::new(
                     app,
                     dashboard::WINDOW_LABEL,
-                    tauri::WebviewUrl::External(main_url.clone()),
+                    tauri::WebviewUrl::External(dashboard::last_page(&main_url)),
                 )
                 .title(&window_title)
                 .inner_size(800.0, 600.0)
@@ -2117,12 +2118,13 @@ pub fn run() {
                             match resolved {
                                 Ok(path) => {
                                     info!("Saving download to {}", path.display());
-                                    dashboard::download_started(&path);
+                                    window_downloads.started();
                                     *destination = path;
                                     true
                                 }
                                 Err(error) => {
                                     warn!("Cannot save download: {error}");
+                                    window_downloads.refused();
                                     webview.app_handle().dialog()
                                         .message(dialog_text(format!("Cannot save export to Downloads: {error}")))
                                         .kind(MessageDialogKind::Error)
@@ -2134,7 +2136,7 @@ pub fn run() {
                         }
                         tauri::webview::DownloadEvent::Finished { path, success, .. } => {
                             info!("Download finished: success={success} path={path:?}");
-                            if !dashboard::download_finished(path.as_deref()) {
+                            if !window_downloads.finished(success) {
                                 return true;
                             }
                             if success && downloads::is_empty(path.as_deref()) {

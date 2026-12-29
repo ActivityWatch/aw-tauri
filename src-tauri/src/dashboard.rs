@@ -4,13 +4,12 @@
 //! Linux), and most people leave the app in the tray for days. So the window is
 //! built when somebody opens the dashboard and destroyed when it is closed.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use tauri::{AppHandle, Manager, WebviewWindow, Window, WindowEvent};
+use tauri::{AppHandle, Manager, Url, WebviewWindow, Window, WindowEvent};
 
 pub const WINDOW_LABEL: &str = "main";
 
@@ -21,8 +20,10 @@ static BUILDER: OnceLock<Builder> = OnceLock::new();
 static OPENING: Mutex<()> = Mutex::new(());
 /// Set from the close request until the old window is gone.
 static CLOSING: AtomicBool = AtomicBool::new(false);
-/// Where the exports that are being saved right now go.
-static DOWNLOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The address shown when the window was closed.
+static LAST_PAGE: Mutex<Option<Url>> = Mutex::new(None);
+/// Exports that are being saved right now.
+static SAVING: AtomicUsize = AtomicUsize::new(0);
 
 /// How to build the window. Nothing is built yet.
 pub fn init(builder: Builder) {
@@ -55,8 +56,6 @@ pub fn open(app: &AppHandle) {
                     warn!("The dashboard was opened before the server was ready");
                     return;
                 };
-                // The last window took its downloads with it.
-                downloads().clear();
                 match build(&app) {
                     Ok(window) => {
                         info!("Opened the dashboard window");
@@ -75,34 +74,65 @@ pub fn open(app: &AppHandle) {
     });
 }
 
-fn downloads() -> MutexGuard<'static, Vec<PathBuf>> {
-    DOWNLOADS
+/// The dashboard's address, on the page the user closed it on.
+pub fn last_page(dashboard: &Url) -> Url {
+    let last = LAST_PAGE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    resume(dashboard, last.as_ref())
 }
 
-pub fn download_started(destination: &Path) {
-    downloads().push(destination.to_path_buf());
-}
-
-/// Whether this is the first report that a download ended. Tell the user only then:
-/// on Linux the handlers of windows closed earlier stay connected, so one download
-/// is reported once for every time the dashboard was opened.
-pub fn download_finished(path: Option<&Path>) -> bool {
-    finish(&mut downloads(), path)
-}
-
-fn finish(active: &mut Vec<PathBuf>, path: Option<&Path>) -> bool {
-    match path.and_then(|path| active.iter().position(|known| known == path)) {
-        Some(index) => {
-            active.remove(index);
-            true
-        }
-        // A repeated report.
-        None if path.is_some() && cfg!(target_os = "linux") => false,
-        // A failed download has no path, and macOS never gives one.
-        None => active.pop().is_some(),
+/// The web UI keeps its page in the fragment. Nothing else is taken over, and nothing
+/// at all from another address: the dashboard's own one can carry the API key.
+fn resume(dashboard: &Url, last: Option<&Url>) -> Url {
+    let mut url = dashboard.clone();
+    if let Some(last) = last.filter(|last| last.origin() == dashboard.origin()) {
+        url.set_fragment(last.fragment());
     }
+    url
+}
+
+/// The downloads that one window's handler let through.
+///
+/// On Linux the handlers of windows closed earlier stay connected. A download asks one
+/// of them where to go, but tells all of them that it ended, failed ones without a path.
+/// So only the handler that was asked may count it and tell the user.
+#[derive(Default)]
+pub struct Downloads {
+    saving: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+impl Downloads {
+    pub fn started(&self) {
+        self.saving.fetch_add(1, Ordering::SeqCst);
+        SAVING.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The user was told already. Linux still reports a refused download as failed.
+    pub fn refused(&self) {
+        if cfg!(target_os = "linux") {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether to tell the user how this download ended.
+    pub fn finished(&self, success: bool) -> bool {
+        if !success && take(&self.refused) {
+            return false;
+        }
+        take(&self.saving) && take(&SAVING)
+    }
+}
+
+/// Count one down, unless nothing is left.
+fn take(count: &AtomicUsize) -> bool {
+    // Handlers run on the event loop only, so nothing changes the count in between.
+    let left = count.load(Ordering::SeqCst);
+    if left > 0 {
+        count.store(left - 1, Ordering::SeqCst);
+    }
+    left > 0
 }
 
 /// Let a close request destroy the window, unless an export is still being saved.
@@ -111,7 +141,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
     if let WindowEvent::CloseRequested { api, .. } = event {
-        if !downloads().is_empty() {
+        if SAVING.load(Ordering::SeqCst) > 0 {
             info!("An export is still being saved: hiding the dashboard instead of closing it");
             api.prevent_close();
             if let Err(e) = window.hide() {
@@ -119,35 +149,67 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             }
         } else {
             CLOSING.store(true, Ordering::SeqCst);
+            let page = window
+                .get_webview_window(WINDOW_LABEL)
+                .and_then(|window| window.url().ok());
+            *LAST_PAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = page;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::finish;
-    use std::path::{Path, PathBuf};
+    use super::{resume, Downloads, SAVING};
+    use std::sync::atomic::Ordering;
+    use tauri::Url;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_download_reported_by_every_earlier_window_counts_once() {
-        let (a, b) = (Path::new("/d/a.json"), Path::new("/d/b.json"));
-        let mut active = vec![a.to_path_buf(), b.to_path_buf()];
-        assert!(finish(&mut active, Some(a)));
-        assert!(!finish(&mut active, Some(a)));
+    fn the_dashboard_opens_on_the_page_it_was_closed_on() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        let dashboard = url("http://127.0.0.1:5600/?token=secret");
+        assert_eq!(resume(&dashboard, None), dashboard);
         assert_eq!(
-            active,
-            [b.to_path_buf()],
-            "the other one is still being saved"
+            resume(&dashboard, Some(&url("http://127.0.0.1:5600/#/timeline"))),
+            url("http://127.0.0.1:5600/?token=secret#/timeline")
         );
-        assert!(finish(&mut active, Some(b)));
-        assert!(active.is_empty());
+        for other in [
+            "http://127.0.0.1:5601/#/x",
+            "https://example.com/#/x",
+            "about:blank",
+        ] {
+            assert_eq!(resume(&dashboard, Some(&url(other))), dashboard);
+        }
+        // The server failed to start: the window explains nothing and gets no address.
+        let blank = url("about:blank");
+        assert_eq!(resume(&blank, Some(&dashboard)), blank);
     }
 
+    // One test, because the count is shared by the whole app.
     #[test]
-    fn a_download_without_a_path_still_ends() {
-        let mut active = vec![PathBuf::from("/d/a.json")];
-        assert!(finish(&mut active, None));
-        assert!(!finish(&mut active, None));
+    fn only_the_handler_that_was_asked_settles_a_download() {
+        let saving = || SAVING.load(Ordering::SeqCst);
+        let (asked, stale) = (Downloads::default(), Downloads::default());
+        asked.started();
+        asked.started();
+        // The first one fails and the second is saved; both handlers hear of both.
+        assert!(!stale.finished(false));
+        assert!(asked.finished(false));
+        assert_eq!(saving(), 1, "the second one is still being saved");
+        assert!(asked.finished(true));
+        assert!(!stale.finished(true));
+        assert_eq!(saving(), 0);
+
+        // A refused download does not settle one that is being saved.
+        #[cfg(target_os = "linux")]
+        {
+            asked.started();
+            asked.refused();
+            assert!(!asked.finished(false));
+            assert_eq!(saving(), 1);
+            assert!(asked.finished(true));
+            assert_eq!(saving(), 0);
+        }
     }
 }
