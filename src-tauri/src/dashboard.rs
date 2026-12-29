@@ -136,9 +136,15 @@ impl Downloads {
         SAVING.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The user was told already. Linux still reports a refused download as failed.
+    /// The user was told already. WebKitGTK still reports a refused download as failed.
     pub fn refused(&self) {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )) {
             self.refused.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -153,7 +159,13 @@ impl Downloads {
 }
 
 fn take_pending_close() -> bool {
-    SAVING.load(Ordering::SeqCst) == 0 && CLOSE_AFTER_DOWNLOADS.swap(false, Ordering::SeqCst)
+    let close =
+        SAVING.load(Ordering::SeqCst) == 0 && CLOSE_AFTER_DOWNLOADS.swap(false, Ordering::SeqCst);
+    if close {
+        // close() queues CloseRequested; block a show before that event arrives.
+        CLOSING.store(true, Ordering::SeqCst);
+    }
+    close
 }
 
 /// Release a hidden dashboard after the last export, unless it was reopened.
@@ -161,6 +173,7 @@ pub fn downloads_finished(app: &AppHandle) {
     if take_pending_close() {
         if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
             if let Err(e) = window.close() {
+                CLOSING.store(false, Ordering::SeqCst);
                 warn!("Failed to close the dashboard after its exports: {e}");
             }
         }
@@ -204,7 +217,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, SAVING};
+    use super::{resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, CLOSING, SAVING};
     use std::sync::atomic::Ordering;
     use tauri::Url;
 
@@ -252,10 +265,21 @@ mod tests {
         assert!(!take_pending_close());
         assert!(asked.finished(true));
         assert!(take_pending_close());
+        assert!(
+            CLOSING.load(Ordering::SeqCst),
+            "queued close must block a racing show"
+        );
         assert!(!take_pending_close());
+        CLOSING.store(false, Ordering::SeqCst);
 
         // A refused download does not settle one that is being saved.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
         {
             asked.started();
             asked.refused();
