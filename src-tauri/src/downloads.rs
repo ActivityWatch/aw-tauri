@@ -84,6 +84,17 @@ impl Destinations {
     }
 }
 
+/// Whether a finished download is an empty file, which no export is: a JSON export has at
+/// least its braces, and a CSV export its header line.
+///
+/// WebKitGTK reports such a download as successful. The server breaks off the connection
+/// when an export fails, but libsoup takes a connection closed between two chunks for the
+/// end of the answer.
+pub fn is_empty(path: Option<&Path>) -> bool {
+    path.and_then(|path| path.metadata().ok())
+        .is_some_and(|file| file.is_file() && file.len() == 0)
+}
+
 /// Message confirming a saved export, or `None` when success cannot be confirmed.
 ///
 /// Only a native `success=true` completion that names its path counts: file
@@ -106,6 +117,22 @@ mod tests {
         assert_eq!(saved_message(true, None), None);
         assert_eq!(saved_message(false, Some(path)), None);
         assert_eq!(saved_message(false, None), None);
+    }
+
+    #[test]
+    fn only_an_existing_file_without_content_is_empty() {
+        let dir = std::env::temp_dir().join(format!("aw-empty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aw-buckets-export.json");
+        assert!(!is_empty(Some(&file)), "a file that isn't there");
+        std::fs::write(&file, "").unwrap();
+        assert!(is_empty(Some(&file)));
+        std::fs::write(&file, r#"{"buckets":{}}"#).unwrap();
+        assert!(!is_empty(Some(&file)));
+        assert!(!is_empty(Some(&dir)));
+        assert!(!is_empty(None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
