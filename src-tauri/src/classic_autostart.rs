@@ -12,17 +12,43 @@ use tauri::AppHandle;
 
 use crate::profile;
 
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseOutcome {
+    released: bool,
+    error: Option<String>,
+}
+
+impl From<Result<bool, String>> for ReleaseOutcome {
+    fn from(result: Result<bool, String>) -> Self {
+        match result {
+            Ok(released) => Self {
+                released,
+                error: None,
+            },
+            Err(e) => Self {
+                released: false,
+                error: Some(e),
+            },
+        }
+    }
+}
+
 /// Remove the classic app's login entry of the current profile, if it is
 /// active, and tell the user. A failure is only logged: this app's own
 /// registration has already succeeded.
 pub fn take_over(app: &AppHandle) {
-    match release(&profile::current_profile()) {
-        Ok(true) => {
+    let outcome = release(&profile::current_profile());
+    match (outcome.released, outcome.error) {
+        (true, None) => {
             log::info!("Removed the classic app's login entry; this app starts at login instead");
             notify(app);
         }
-        Ok(false) => {}
-        Err(e) => log::warn!("Failed to remove the classic app's login entry: {e}"),
+        (true, Some(e)) => {
+            log::warn!("Partially removed the classic app's login entry; remaining error: {e}");
+            notify(app);
+        }
+        (false, None) => {}
+        (false, Some(e)) => log::warn!("Failed to remove the classic app's login entry: {e}"),
     }
 }
 
@@ -56,18 +82,20 @@ fn suffix(profile: &str) -> String {
 
 /// Returns whether an active entry was removed.
 #[cfg(target_os = "linux")]
-fn release(profile: &str) -> Result<bool, String> {
+fn release(profile: &str) -> ReleaseOutcome {
     let env_path = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let config_home = env_path("XDG_CONFIG_HOME")
+    let Some(config_home) = env_path("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
-        .ok_or("home directory unavailable")?;
+    else {
+        return Err("home directory unavailable".to_string()).into();
+    };
     let system = env_path("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
     let system: Vec<_> = std::env::split_paths(&system)
         .filter(|path| path.is_absolute())
         .collect();
-    release_linux(&config_home, &system, profile)
+    release_linux(&config_home, &system, profile).into()
 }
 
 /// The user's file wins over the system-wide one. That one can't be deleted, so
@@ -111,9 +139,11 @@ fn release_linux(
 }
 
 #[cfg(target_os = "macos")]
-fn release(profile: &str) -> Result<bool, String> {
-    let home = dirs::home_dir().ok_or("home directory unavailable")?;
-    release_macos(&home, profile)
+fn release(profile: &str) -> ReleaseOutcome {
+    let Some(home) = dirs::home_dir() else {
+        return Err("home directory unavailable".to_string()).into();
+    };
+    release_macos(&home, profile).into()
 }
 
 /// `launchctl` is not involved: removing the plist takes effect at the next
@@ -143,7 +173,7 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const EXPLORER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
 
 #[cfg(windows)]
-fn release(profile: &str) -> Result<bool, String> {
+fn release(profile: &str) -> ReleaseOutcome {
     let (run_value, shortcut) = if profile::is_default(profile) {
         // The installer's shortcut belongs to the default profile.
         (
@@ -179,7 +209,7 @@ fn switched_off(kind: &str, name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> Result<bool, String> {
+fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> ReleaseOutcome {
     use std::io::ErrorKind::NotFound;
     use winreg::{
         enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
@@ -187,6 +217,7 @@ fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> Resul
     };
 
     let mut released = false;
+    let mut errors = Vec::new();
     if !switched_off("Run", run_value) {
         let deleted = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
@@ -194,7 +225,7 @@ fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> Resul
         match deleted {
             Ok(()) => released = true,
             Err(e) if e.kind() == NotFound => {}
-            Err(e) => return Err(format!("Run value {run_value}: {e}")),
+            Err(e) => errors.push(format!("Run value {run_value}: {e}")),
         }
     }
     if let Some(shortcut) = shortcut {
@@ -203,16 +234,22 @@ fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> Resul
             match std::fs::remove_file(shortcut) {
                 Ok(()) => released = true,
                 Err(e) if e.kind() == NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", shortcut.display())),
+                Err(e) => errors.push(format!("{}: {e}", shortcut.display())),
             }
         }
     }
-    Ok(released)
+    ReleaseOutcome {
+        released,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn release(_profile: &str) -> Result<bool, String> {
-    Ok(false)
+fn release(_profile: &str) -> ReleaseOutcome {
+    ReleaseOutcome {
+        released: false,
+        error: None,
+    }
 }
 
 #[cfg(test)]
@@ -234,7 +271,13 @@ mod tests {
         // Run the real environment-reading entry point in a child, so HOME and
         // the working directory cannot affect other tests or the user's files.
         if std::env::var_os("AW_TAURI_TEST_RELATIVE_XDG").is_some() {
-            assert!(!release("default").unwrap());
+            assert_eq!(
+                release("default"),
+                ReleaseOutcome {
+                    released: false,
+                    error: None,
+                }
+            );
             assert!(Path::new("relative-home/autostart/aw-qt.desktop").is_file());
             assert!(Path::new("relative-system/autostart/aw-qt.desktop").is_file());
             assert!(Path::new("autostart/aw-qt.desktop").is_file());
@@ -431,14 +474,42 @@ mod tests {
         write(&shortcut, "lnk");
 
         switch(3);
-        assert_eq!(release_windows(&name, Some(&shortcut)), Ok(false));
+        assert_eq!(
+            release_windows(&name, Some(&shortcut)),
+            ReleaseOutcome {
+                released: false,
+                error: None,
+            }
+        );
         assert!(run.get_value::<String, _>(&name).is_ok());
         assert!(shortcut.exists());
 
         switch(2);
-        assert_eq!(release_windows(&name, Some(&shortcut)), Ok(true));
+        assert_eq!(
+            release_windows(&name, Some(&shortcut)),
+            ReleaseOutcome {
+                released: true,
+                error: None,
+            }
+        );
         assert!(run.get_value::<String, _>(&name).is_err());
         assert!(!shortcut.exists());
-        assert_eq!(release_windows(&name, Some(&shortcut)), Ok(false));
+        assert_eq!(
+            release_windows(&name, Some(&shortcut)),
+            ReleaseOutcome {
+                released: false,
+                error: None,
+            }
+        );
+
+        // Partial success: deleting the Run value still reports released=true
+        // when removing the shortcut fails with a non-NotFound error.
+        run.set_value(&name, &"aw-qt.exe").expect("set Run value");
+        let dir_shortcut = tmp.0.join(format!("{name}-dir.lnk"));
+        std::fs::create_dir(&dir_shortcut).expect("create dir");
+        let partial = release_windows(&name, Some(&dir_shortcut));
+        assert!(partial.released);
+        assert!(partial.error.is_some());
+        assert!(run.get_value::<String, _>(&name).is_err());
     }
 }
