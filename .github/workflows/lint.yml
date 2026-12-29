@@ -44,10 +44,10 @@ jobs:
       with:
         submodules: 'recursive'
     - name: Install dependencies
+      timeout-minutes: 15
       run: |
         # From: https://tauri.app/v1/guides/getting-started/prerequisites
-        sudo apt update
-        sudo apt install -y libwebkit2gtk-4.1-dev \
+        .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
             wget \
