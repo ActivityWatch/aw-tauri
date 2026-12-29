@@ -62,8 +62,8 @@ fn notify(app: &AppHandle, partial: bool) {
     let (title, body) = if partial {
         (
             "Both ActivityWatch apps may still start at login",
-            "Some classic app login entries could not be removed. Turn off \
-             \"Start at login\" in the classic app to prevent both apps from starting.",
+            "Some classic app login entries could not be removed. Disable the classic \
+             app's remaining entries in your system's startup settings to prevent both apps from starting.",
         )
     } else {
         (
@@ -159,7 +159,7 @@ fn release(profile: &str) -> ReleaseOutcome {
 fn release_macos(
     home: &std::path::Path,
     profile: &str,
-    enabled: impl FnOnce(&std::path::Path, &str) -> Result<bool, String>,
+    enabled: impl FnOnce(&std::path::Path, &str, bool) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let label = format!("net.activitywatch.aw-qt{}", suffix(profile));
     let plist = home
@@ -179,12 +179,12 @@ fn release_macos(
     if dict.get("Label").and_then(plist::Value::as_string) != Some(label.as_str()) {
         return Err(format!("{}: unexpected LaunchAgent label", plist.display()));
     }
-    match dict.get("Disabled") {
-        Some(plist::Value::Boolean(true)) => return Ok(false),
-        Some(plist::Value::Boolean(false)) | None => {}
+    let plist_enabled = match dict.get("Disabled") {
+        Some(plist::Value::Boolean(disabled)) => !disabled,
+        None => true,
         Some(_) => return Err(format!("{}: invalid Disabled value", plist.display())),
-    }
-    if !enabled(&plist, &label)? {
+    };
+    if !enabled(&plist, &label, plist_enabled)? {
         return Ok(false);
     }
     std::fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
@@ -194,26 +194,16 @@ fn release_macos(
 /// System Settings stores approval separately from the plist. Query Apple's
 /// legacy-service API as well as launchd's persistent enable/disable override.
 #[cfg(target_os = "macos")]
-fn macos_entry_enabled(path: &std::path::Path, label: &str) -> Result<bool, String> {
+fn macos_entry_enabled(
+    path: &std::path::Path,
+    label: &str,
+    plist_enabled: bool,
+) -> Result<bool, String> {
     use objc2::{msg_send, runtime::AnyClass};
     use objc2_foundation::NSURL;
 
     #[link(name = "ServiceManagement", kind = "framework")]
     unsafe extern "C" {}
-
-    // SMAppService arrived in macOS 13. Older systems keep the classic entry:
-    // without an approval query we cannot confirm that it is enabled.
-    let class = AnyClass::get(c"SMAppService").ok_or_else(|| {
-        "SMAppService is unavailable; leaving the classic entry alone".to_string()
-    })?;
-    let url = NSURL::from_file_path(path).ok_or_else(|| "invalid plist path".to_string())?;
-    // SAFETY: documented class method, NSURL argument and NSInteger result.
-    let status: isize = unsafe { msg_send![class, statusForLegacyURL: &*url] };
-    if status != 1 {
-        // SMAppServiceStatusEnabled is 1; approval-required/not-found/unknown
-        // states are not evidence that the agent will start at login.
-        return Ok(false);
-    }
 
     // SAFETY: getuid has no preconditions and does not change process state.
     let uid = unsafe { libc::getuid() };
@@ -225,11 +215,25 @@ fn macos_entry_enabled(path: &std::path::Path, label: &str) -> Result<bool, Stri
         return Err("could not read launchd disabled services".to_string());
     }
     let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
-    launchd_entry_enabled(text, label)
+    if !launchd_entry_enabled(text, label, plist_enabled)? {
+        return Ok(false);
+    }
+
+    // SMAppService arrived in macOS 13. Older systems keep the classic entry:
+    // without an approval query we cannot confirm that it is enabled.
+    let class = AnyClass::get(c"SMAppService").ok_or_else(|| {
+        "SMAppService is unavailable; leaving the classic entry alone".to_string()
+    })?;
+    let url = NSURL::from_file_path(path).ok_or_else(|| "invalid plist path".to_string())?;
+    // SAFETY: documented class method, NSURL argument and NSInteger result.
+    let status: isize = unsafe { msg_send![class, statusForLegacyURL: &*url] };
+    // SMAppServiceStatusEnabled is 1; other states are not evidence that
+    // the agent is allowed to start at login.
+    Ok(status == 1)
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn launchd_entry_enabled(output: &str, label: &str) -> Result<bool, String> {
+fn launchd_entry_enabled(output: &str, label: &str, plist_enabled: bool) -> Result<bool, String> {
     let body = output
         .trim()
         .strip_prefix("disabled services = {")
@@ -248,8 +252,8 @@ fn launchd_entry_enabled(output: &str, label: &str) -> Result<bool, String> {
             };
         }
     }
-    // No override means the plist's own Disabled value applies (checked above).
-    Ok(true)
+    // A launchd override takes precedence over the plist's Disabled key.
+    Ok(plist_enabled)
 }
 
 #[cfg(windows)]
@@ -263,23 +267,29 @@ fn release(profile: &str) -> ReleaseOutcome {
         // The installer's shortcut belongs to the default profile.
         (
             "ActivityWatch".to_string(),
-            startup_folder().map(|dir| dir.join("ActivityWatch.lnk")),
+            startup_folder().map(|dir| Some(dir.join("ActivityWatch.lnk"))),
         )
     } else {
-        (format!("ActivityWatch ({profile})"), None)
+        (format!("ActivityWatch ({profile})"), Ok(None))
     };
-    release_windows(&run_value, shortcut.as_deref())
+    release_windows(
+        &run_value,
+        shortcut
+            .as_ref()
+            .map(|path| path.as_deref())
+            .map_err(String::as_str),
+    )
 }
 
 #[cfg(windows)]
-fn startup_folder() -> Option<std::path::PathBuf> {
+fn startup_folder() -> Result<std::path::PathBuf, String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(format!(r"{EXPLORER_KEY}\Shell Folders"))
         .and_then(|key| key.get_value::<String, _>("Startup"))
-        .ok()
         .map(Into::into)
+        .map_err(|e| format!("Windows Startup folder lookup: {e}"))
 }
 
 /// Whether Task Manager has switched the entry off (an odd first byte).
@@ -294,7 +304,10 @@ fn switched_off(kind: &str, name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> ReleaseOutcome {
+fn release_windows(
+    run_value: &str,
+    shortcut: Result<Option<&std::path::Path>, &str>,
+) -> ReleaseOutcome {
     use std::io::ErrorKind::NotFound;
     use winreg::{
         enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
@@ -303,6 +316,13 @@ fn release_windows(run_value: &str, shortcut: Option<&std::path::Path>) -> Relea
 
     let mut released = false;
     let mut errors = Vec::new();
+    let shortcut = match shortcut {
+        Ok(path) => path,
+        Err(e) => {
+            errors.push(e.to_string());
+            None
+        }
+    };
     if !switched_off("Run", run_value) {
         let deleted = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
@@ -553,7 +573,7 @@ mod tests {
         write(&entry, active);
         write(&research, &active.replace("aw-qt", "aw-qt-research"));
 
-        let enabled = |_: &Path, _: &str| Ok(true);
+        let enabled = |_: &Path, _: &str, enabled: bool| Ok(enabled);
         assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(true));
         assert!(!entry.exists());
         assert!(research.exists());
@@ -583,15 +603,33 @@ mod tests {
             .unwrap();
         let before = std::fs::read(&entry).unwrap();
         assert_eq!(
-            release_macos(&tmp.0, "default", |_, _| panic!("disabled plist")),
+            release_macos(&tmp.0, "default", |_, _, enabled| {
+                assert!(!enabled);
+                Ok(enabled)
+            }),
             Ok(false)
         );
         assert_eq!(std::fs::read(&entry).unwrap(), before);
+        // launchctl enable overrides Disabled=true without rewriting the plist.
+        assert_eq!(
+            release_macos(&tmp.0, "default", |_, label, enabled| {
+                launchd_entry_enabled(
+                    "disabled services = {\n\"net.activitywatch.aw-qt\" => false\n}",
+                    label,
+                    enabled,
+                )
+            }),
+            Ok(true)
+        );
+        assert!(!entry.exists());
         dict.insert("Disabled".into(), false.into());
         plist::Value::Dictionary(dict)
             .to_file_binary(&entry)
             .unwrap();
-        assert_eq!(release_macos(&tmp.0, "default", |_, _| Ok(true)), Ok(true));
+        assert_eq!(
+            release_macos(&tmp.0, "default", |_, _, enabled| Ok(enabled)),
+            Ok(true)
+        );
         assert!(!entry.exists());
     }
 
@@ -606,7 +644,7 @@ mod tests {
             "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>";
         write(&entry, active);
         assert_eq!(
-            release_macos(&tmp.0, "default", |path, label| {
+            release_macos(&tmp.0, "default", |path, label, _| {
                 assert_eq!(path, entry);
                 assert_eq!(label, "net.activitywatch.aw-qt");
                 Ok(false)
@@ -614,7 +652,7 @@ mod tests {
             Ok(false)
         );
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
-        assert!(release_macos(&tmp.0, "default", |_, _| Err("unavailable".into())).is_err());
+        assert!(release_macos(&tmp.0, "default", |_, _, _| Err("unavailable".into())).is_err());
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
 
         for invalid in [
@@ -623,7 +661,7 @@ mod tests {
             "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string><key>Disabled</key><string>true</string></dict></plist>",
         ] {
             write(&entry, invalid);
-            assert!(release_macos(&tmp.0, "default", |_, _| panic!("invalid plist")).is_err());
+            assert!(release_macos(&tmp.0, "default", |_, _, _| panic!("invalid plist")).is_err());
             assert_eq!(std::fs::read_to_string(&entry).unwrap(), invalid);
         }
     }
@@ -633,21 +671,29 @@ mod tests {
     fn reads_launchd_override_for_exact_profile() {
         let label = "net.activitywatch.aw-qt";
         let disabled = "disabled services = {\n\t\"net.activitywatch.aw-qt\" => true\n}";
-        assert_eq!(launchd_entry_enabled(disabled, label), Ok(false));
+        assert_eq!(launchd_entry_enabled(disabled, label, true), Ok(false));
         assert_eq!(
-            launchd_entry_enabled(&disabled.replace("true", "disabled"), label),
+            launchd_entry_enabled(&disabled.replace("true", "disabled"), label, true),
             Ok(false)
         );
         assert_eq!(
-            launchd_entry_enabled(&disabled.replace("true", "false"), label),
+            launchd_entry_enabled(&disabled.replace("true", "false"), label, true),
             Ok(true)
         );
         assert_eq!(
-            launchd_entry_enabled(disabled, "net.activitywatch.aw-qt-research"),
+            launchd_entry_enabled(&disabled.replace("true", "false"), label, false),
+            Ok(true)
+        );
+        assert_eq!(
+            launchd_entry_enabled("disabled services = {\n}", label, false),
+            Ok(false)
+        );
+        assert_eq!(
+            launchd_entry_enabled(disabled, "net.activitywatch.aw-qt-research", true),
             Ok(true)
         );
         for unknown in ["", "permission denied", "disabled services = {\ninvalid\n}"] {
-            assert!(launchd_entry_enabled(unknown, label).is_err());
+            assert!(launchd_entry_enabled(unknown, label, true).is_err());
         }
     }
 
@@ -662,7 +708,7 @@ mod tests {
             &entry,
             "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>",
         );
-        let result = macos_entry_enabled(&entry, "net.activitywatch.aw-qt");
+        let result = macos_entry_enabled(&entry, "net.activitywatch.aw-qt", true);
         if objc2::runtime::AnyClass::get(c"SMAppService").is_some() {
             assert_eq!(result, Ok(false));
         } else {
@@ -727,7 +773,7 @@ mod tests {
 
         switch(3);
         assert_eq!(
-            release_windows(&name, Some(&shortcut)),
+            release_windows(&name, Ok(Some(&shortcut))),
             ReleaseOutcome {
                 released: false,
                 error: None,
@@ -738,7 +784,7 @@ mod tests {
 
         switch(2);
         assert_eq!(
-            release_windows(&name, Some(&shortcut)),
+            release_windows(&name, Ok(Some(&shortcut))),
             ReleaseOutcome {
                 released: true,
                 error: None,
@@ -747,7 +793,7 @@ mod tests {
         assert!(run.get_value::<String, _>(&name).is_err());
         assert!(!shortcut.exists());
         assert_eq!(
-            release_windows(&name, Some(&shortcut)),
+            release_windows(&name, Ok(Some(&shortcut))),
             ReleaseOutcome {
                 released: false,
                 error: None,
@@ -759,9 +805,20 @@ mod tests {
         run.set_value(&name, &"aw-qt.exe").expect("set Run value");
         let dir_shortcut = tmp.0.join(format!("{name}-dir.lnk"));
         std::fs::create_dir(&dir_shortcut).expect("create dir");
-        let partial = release_windows(&name, Some(&dir_shortcut));
+        let partial = release_windows(&name, Ok(Some(&dir_shortcut)));
         assert!(partial.released);
         assert!(partial.error.is_some());
+        assert!(run.get_value::<String, _>(&name).is_err());
+
+        // An unreadable Startup folder is a failed cleanup, not proof that
+        // there was no shortcut. The Run value can still be removed.
+        run.set_value(&name, &"aw-qt.exe").expect("set Run value");
+        let partial = release_windows(&name, Err("Startup folder lookup denied"));
+        assert!(partial.released);
+        assert_eq!(
+            partial.error.as_deref(),
+            Some("Startup folder lookup denied")
+        );
         assert!(run.get_value::<String, _>(&name).is_err());
     }
 }
