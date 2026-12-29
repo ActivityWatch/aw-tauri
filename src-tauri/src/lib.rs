@@ -2083,7 +2083,14 @@ pub fn run() {
                         }
                         tauri::webview::DownloadEvent::Finished { path, success, .. } => {
                             info!("Download finished: success={success} path={path:?}");
-                            if let Some(message) = export_saved_dialog_text(success, path.as_deref()) {
+                            if success && downloads::is_empty(path.as_deref()) {
+                                warn!("The downloaded file is empty");
+                                webview.app_handle().dialog()
+                                    .message("The exported file is empty: your data was not saved. The server could not finish the export; the reason is in the log (tray menu, \"Open log folder\").")
+                                    .kind(MessageDialogKind::Error)
+                                    .title("Export failed")
+                                    .show(|_| {});
+                            } else if let Some(message) = export_saved_dialog_text(success, path.as_deref()) {
                                 webview.app_handle().dialog()
                                     .message(message)
                                     .kind(MessageDialogKind::Info)
