@@ -2159,6 +2159,7 @@ pub fn run() {
                                     .title("Export failed")
                                     .show(|_| {});
                             }
+                            dashboard::downloads_finished(webview.app_handle());
                             true
                         }
                         _ => true,

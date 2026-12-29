@@ -5,7 +5,7 @@
 //! built when somebody opens the dashboard and destroyed when it is closed.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -24,6 +24,8 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 static LAST_PAGE: Mutex<Option<Url>> = Mutex::new(None);
 /// Exports that are being saved right now.
 static SAVING: AtomicUsize = AtomicUsize::new(0);
+/// A close that hid the dashboard until its exports finish.
+static CLOSE_AFTER_DOWNLOADS: AtomicBool = AtomicBool::new(false);
 
 /// How to build the window. Nothing is built yet.
 pub fn init(builder: Builder) {
@@ -41,36 +43,61 @@ pub fn open(app: &AppHandle) {
         let _guard = OPENING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if CLOSING.load(Ordering::SeqCst) {
-            // Showing the old window now would lose this request with it.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while app.get_webview_window(WINDOW_LABEL).is_some() && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let existing = app.get_webview_window(WINDOW_LABEL);
+            if CLOSING.load(Ordering::SeqCst) && existing.is_some() {
+                // Never clear the flag while the dying window is still registered.
                 std::thread::sleep(Duration::from_millis(10));
+                continue;
             }
-            CLOSING.store(false, Ordering::SeqCst);
-        }
-        let window = match app.get_webview_window(WINDOW_LABEL) {
-            Some(window) => window,
-            None => {
-                let Some(build) = BUILDER.get() else {
-                    warn!("The dashboard was opened before the server was ready");
-                    return;
-                };
-                match build(&app) {
-                    Ok(window) => {
-                        info!("Opened the dashboard window");
-                        window
-                    }
-                    Err(e) => {
-                        warn!("Failed to create the dashboard window: {e}");
+            let window = match existing {
+                Some(window) => window,
+                None => {
+                    CLOSING.store(false, Ordering::SeqCst);
+                    let Some(build) = BUILDER.get() else {
+                        warn!("The dashboard was opened before the server was ready");
                         return;
+                    };
+                    match build(&app) {
+                        Ok(window) => {
+                            info!("Opened the dashboard window");
+                            window
+                        }
+                        Err(e) => {
+                            warn!("Failed to create the dashboard window: {e}");
+                            return;
+                        }
                     }
                 }
+            };
+            // CloseRequested runs on the main thread. Check and show together
+            // there so a close between the lookup and show makes us retry.
+            let (send, receive) = mpsc::channel();
+            if let Err(e) = app.run_on_main_thread(move || {
+                let result = if CLOSING.load(Ordering::SeqCst) {
+                    Ok(false)
+                } else {
+                    CLOSE_AFTER_DOWNLOADS.store(false, Ordering::SeqCst);
+                    window
+                        .show()
+                        .and_then(|()| window.set_focus())
+                        .map(|()| true)
+                };
+                let _ = send.send(result);
+            }) {
+                warn!("Failed to schedule opening the dashboard: {e}");
+                return;
             }
-        };
-        if let Err(e) = window.show().and_then(|()| window.set_focus()) {
-            warn!("Failed to show the dashboard window: {e}");
+            match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(true)) => return,
+                Ok(Ok(false)) | Ok(Err(_)) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
         }
+        warn!("Timed out waiting to open the dashboard window");
     });
 }
 
@@ -125,6 +152,21 @@ impl Downloads {
     }
 }
 
+fn take_pending_close() -> bool {
+    SAVING.load(Ordering::SeqCst) == 0 && CLOSE_AFTER_DOWNLOADS.swap(false, Ordering::SeqCst)
+}
+
+/// Release a hidden dashboard after the last export, unless it was reopened.
+pub fn downloads_finished(app: &AppHandle) {
+    if take_pending_close() {
+        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+            if let Err(e) = window.close() {
+                warn!("Failed to close the dashboard after its exports: {e}");
+            }
+        }
+    }
+}
+
 /// Count one down, unless nothing is left.
 fn take(count: &AtomicUsize) -> bool {
     // Handlers run on the event loop only, so nothing changes the count in between.
@@ -144,6 +186,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         if SAVING.load(Ordering::SeqCst) > 0 {
             info!("An export is still being saved: hiding the dashboard instead of closing it");
             api.prevent_close();
+            CLOSE_AFTER_DOWNLOADS.store(true, Ordering::SeqCst);
             if let Err(e) = window.hide() {
                 warn!("Failed to hide the dashboard window: {e}");
             }
@@ -161,7 +204,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume, Downloads, SAVING};
+    use super::{resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, SAVING};
     use std::sync::atomic::Ordering;
     use tauri::Url;
 
@@ -200,6 +243,16 @@ mod tests {
         assert!(asked.finished(true));
         assert!(!stale.finished(true));
         assert_eq!(saving(), 0);
+
+        // A hidden close waits for all exports, and is consumed only once.
+        asked.started();
+        asked.started();
+        CLOSE_AFTER_DOWNLOADS.store(true, Ordering::SeqCst);
+        assert!(asked.finished(false));
+        assert!(!take_pending_close());
+        assert!(asked.finished(true));
+        assert!(take_pending_close());
+        assert!(!take_pending_close());
 
         // A refused download does not settle one that is being saved.
         #[cfg(target_os = "linux")]
