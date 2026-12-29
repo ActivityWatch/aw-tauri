@@ -199,7 +199,11 @@ fn finish_first_run(config_path: &Path) {
 /// login entry.  After that first run the OS state takes precedence.  A first
 /// run that did not get as far as registering is repeated on the next launch
 /// (see [`begin_first_run`]).
+///
+/// A start from a folder every user may write to (`/tmp`) creates or changes no
+/// login entry. The first-run marker stays, so a later start from elsewhere does.
 pub fn sync_from_config(app: &AppHandle) {
+    let shared_parent = shared_writable_parent();
     // migrate_legacy_* return Some(was_enabled) when they removed an owned legacy
     // entry: Some(true) = entry was active, Some(false) = entry was disabled in place.
     // Create the replacement only when the legacy entry was actually active so we do
@@ -207,6 +211,9 @@ pub fn sync_from_config(app: &AppHandle) {
     let mut register = |enabled| {
         let manager = app.autolaunch();
         if enabled {
+            if let Some(dir) = &shared_parent {
+                return Err(format!("every user can write to {}", dir.display()));
+            }
             manager.enable().map_err(|e| e.to_string())?;
         } else if manager.is_enabled().map_err(|e| e.to_string())? {
             manager.disable().map_err(|e| e.to_string())?;
@@ -287,6 +294,14 @@ pub fn sync_from_config(app: &AppHandle) {
     let is_first_run = first_run_pending(*crate::is_first_run(), &get_config_path());
 
     if apply_first_run_defaults(is_first_run, migration, entry_disabled_in_place(app)) {
+        if let (true, Some(dir)) = (config_enabled, &shared_parent) {
+            warn!(
+                "Not starting at login: every user can write to {}. Move ActivityWatch \
+                 elsewhere, or turn on \"Start at login\" in the tray menu",
+                dir.display()
+            );
+            return;
+        }
         let manager = app.autolaunch();
         let result = if config_enabled {
             manager.enable()
@@ -364,6 +379,9 @@ pub fn refresh_if_registered(app: &AppHandle) {
 /// Only an already-registered entry is refreshed, so the enabled bit is kept.
 /// An entry the user disabled in place (XDG `Hidden=true`) is left alone.
 ///
+/// The entry also stays as it is when this build runs from a folder every user
+/// may write to.
+///
 /// Returns `true` when the entry was rewritten.
 pub fn refresh_registered_path(app: &AppHandle) -> bool {
     let Some(expected) = crate::autostart_entry::expected_registered_path() else {
@@ -377,6 +395,13 @@ pub fn refresh_registered_path(app: &AppHandle) -> bool {
         return false;
     };
     if crate::autostart_entry::executable_matches_path(&executable, &expected) {
+        return false;
+    }
+    if let Some(dir) = crate::autostart_entry::shared_writable_parent(&expected) {
+        warn!(
+            "Autostart entry still runs '{executable}': every user can write to {}",
+            dir.display()
+        );
         return false;
     }
     info!(
@@ -394,6 +419,12 @@ pub fn refresh_registered_path(app: &AppHandle) -> bool {
             false
         }
     }
+}
+
+/// The folder that makes this build's path unfit for an automatic login entry.
+fn shared_writable_parent() -> Option<std::path::PathBuf> {
+    crate::autostart_entry::expected_registered_path()
+        .and_then(|path| crate::autostart_entry::shared_writable_parent(&path))
 }
 
 /// Name of the OS autostart entry, matching the one the plugin registered.
