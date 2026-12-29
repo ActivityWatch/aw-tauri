@@ -844,6 +844,15 @@ pub(crate) fn start_manager_with_notify(
     start_manager_inner(server_port, None, notify_opt_in)
 }
 
+/// A manager that starts nothing and offers nothing to start from the tray, for when our
+/// server failed to start: a watcher would send its data to whichever program has the port.
+pub(crate) fn idle_manager(server_port: u16) -> Arc<Mutex<ManagerState>> {
+    let (tx, _) = channel();
+    let mut state = ManagerState::new(tx, server_port);
+    state.modules.clear();
+    Arc::new(Mutex::new(state))
+}
+
 pub(crate) fn start_manager_with_events(
     server_port: u16,
     event_tx: Sender<ManagerEvent>,
