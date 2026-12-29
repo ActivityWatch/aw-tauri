@@ -176,15 +176,28 @@ fn exporting() -> bool {
     SAVING.load(Ordering::SeqCst) > 0 || FETCHING.load(Ordering::SeqCst) > 0
 }
 
-/// Tells the app how many exports the page is fetching. A page counts one until its
-/// download had time to start, so that there is no gap between the two.
+/// Tells the app how many exports the page is fetching. An export counts until the
+/// page clicked its download link and the download had time to start. Preparing a
+/// large file takes the page a while after the last byte arrived.
 pub const EXPORT_SCRIPT: &str = r#"
 (function () {
     if (window.top !== window) { return; }
     var fetching = 0;
+    var unclicked = [];
     function tell() {
         window.__TAURI_INTERNALS__.invoke('exports_fetching', { count: fetching }).catch(function () {});
     }
+    function settle(entry) {
+        if (entry.settled) { return; }
+        entry.settled = true;
+        unclicked = unclicked.filter(function (other) { return other !== entry; });
+        setTimeout(function () { fetching -= 1; tell(); }, 5000);
+    }
+    document.addEventListener('click', function (e) {
+        if (unclicked.length && e.target.closest && e.target.closest('a[download]')) {
+            settle(unclicked[0]);
+        }
+    }, true);
     var open = XMLHttpRequest.prototype.open;
     var send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function (method, url) {
@@ -197,8 +210,13 @@ pub const EXPORT_SCRIPT: &str = r#"
             this.__awExport = false;
             fetching += 1;
             tell();
+            // Before loadend: the web UI hears that first and may click at once.
+            var entry = { settled: false };
+            unclicked.push(entry);
             this.addEventListener('loadend', function () {
-                setTimeout(function () { fetching -= 1; tell(); }, 5000);
+                if (this.status !== 200) { settle(entry); return; }
+                // Should the page never offer the file, don't keep it forever.
+                setTimeout(function () { settle(entry); }, 300000);
             }, { once: true });
         }
         return send.apply(this, arguments);
