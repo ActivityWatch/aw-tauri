@@ -2662,10 +2662,17 @@ mod tests {
             }))
             .attach(AdHoc::on_request("busy", |request, _| {
                 request.rocket().shutdown().notify();
-                std::thread::sleep(Duration::from_secs(3));
-                Box::pin(async {})
+                // Hold the request past Rocket's deadline without blocking the
+                // executor that must process shutdown. Dropping the runtime
+                // cancels this request after we have checked the outcome.
+                Box::pin(std::future::pending())
             }));
-        let ended = rocket::execute(server.launch());
+        // A single-thread runtime also exercises runners with little CPU parallelism.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = runtime.block_on(server.launch());
         assert!(matches!(
             ended.as_ref().map_err(|e| e.kind()),
             Err(rocket::error::ErrorKind::Shutdown(..))
