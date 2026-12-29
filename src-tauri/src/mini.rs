@@ -162,14 +162,12 @@ pub fn run() {
                     "open" => {
                         // Minting the code is a request to our own server; keep it off the
                         // event loop so a slow answer cannot freeze the tray.
-                        let fallback_url = dashboard_url.to_string();
+                        let dashboard_url = dashboard_url.clone();
                         let api_key = api_key.clone();
                         thread::spawn(move || {
-                            open_dashboard(&dashboard_target(
-                                server_port,
-                                api_key.as_deref(),
-                                fallback_url,
-                            ))
+                            open_dashboard(
+                                dashboard_target(&dashboard_url, api_key.as_deref()).as_str(),
+                            )
                         });
                     }
                     "quit" => {
@@ -385,36 +383,40 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
 /// server for a single-use code and open `#code=<code>` instead. The server can be an
 /// older one without the endpoint, or briefly busy: then fall back to the token URL
 /// rather than leave "Open dashboard" dead.
-fn dashboard_target(port: u16, api_key: Option<&str>, fallback_url: String) -> String {
+fn dashboard_target(dashboard_url: &tauri::Url, api_key: Option<&str>) -> tauri::Url {
     let Some(api_key) = api_key else {
-        return fallback_url;
+        return dashboard_url.clone();
     };
-    match mint_one_time_code(port, api_key) {
-        Some(code) => code_dashboard_url(port, &code),
+    match mint_one_time_code(dashboard_url, api_key) {
+        Some(code) => code_dashboard_url(dashboard_url, &code),
         None => {
             warn!("Could not get a one-time code from the server; opening the dashboard with the API key in the address");
-            fallback_url
+            dashboard_url.clone()
         }
     }
 }
 
-fn code_dashboard_url(port: u16, code: &str) -> String {
-    format!("http://localhost:{port}/#code={code}")
+fn code_dashboard_url(dashboard_url: &tauri::Url, code: &str) -> tauri::Url {
+    let mut url = dashboard_url.clone();
+    url.set_query(None);
+    url.set_fragment(Some(&format!("code={code}")));
+    url
 }
 
-fn mint_one_time_code(port: u16, api_key: &str) -> Option<String> {
-    // Only talk to our own loopback listener; never follow redirects or use proxies.
+fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Option<String> {
+    // Keep the address chosen by build_dashboard_url: it names our listener,
+    // including IPv6 and non-default bind addresses. Never use proxies or redirects.
+    let mut endpoint = dashboard_url.clone();
+    endpoint.set_path("/api/0/auth/code");
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
-    let response = client
-        .post(format!("http://127.0.0.1:{port}/api/0/auth/code"))
-        .bearer_auth(api_key)
-        .send()
-        .ok()?;
+    let response = client.post(endpoint).bearer_auth(api_key).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -467,15 +469,32 @@ mod one_time_code_tests {
     /// One-shot loopback server: answers a single request with `response`, and sends
     /// the raw request text back through the channel.
     fn serve_once(response: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        serve("127.0.0.1:0", vec![response])
+    }
+
+    fn serve(
+        address: &str,
+        responses: Vec<&'static str>,
+    ) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind(address).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap();
-            tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).ok();
-            stream.write_all(response.as_bytes()).unwrap();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                tx.send(String::from_utf8(request).unwrap()).ok();
+                stream.write_all(response.as_bytes()).unwrap();
+            }
         });
         (port, rx)
     }
@@ -483,9 +502,31 @@ mod one_time_code_tests {
     #[test]
     fn the_code_goes_in_the_fragment() {
         assert_eq!(
-            code_dashboard_url(5600, "abc123"),
-            "http://localhost:5600/#code=abc123"
+            code_dashboard_url(
+                &crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret")),
+                "abc123"
+            )
+            .as_str(),
+            "http://127.0.0.1:5600/#code=abc123"
         );
+    }
+
+    #[test]
+    fn the_code_keeps_the_configured_dashboard_host() {
+        for address in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "192.168.1.10",
+        ] {
+            let dashboard = crate::build_dashboard_url(address, 5666, Some("s3cret"));
+            let coded = code_dashboard_url(&dashboard, "abc123");
+            assert_eq!(coded.origin(), dashboard.origin(), "{address}");
+            assert_eq!(coded.query(), None);
+            assert_eq!(coded.fragment(), Some("code=abc123"));
+        }
     }
 
     #[test]
@@ -510,8 +551,12 @@ mod one_time_code_tests {
         let (port, request) = serve_once(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 38\r\n\r\n{\"code\":\"abc123\",\"expires_in_secs\":30}",
         );
-        let url = dashboard_target(port, Some("s3cret"), "http://x/?token=s3cret".to_string());
-        assert_eq!(url, format!("http://localhost:{port}/#code=abc123"));
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        let url = dashboard_target(&dashboard, Some("s3cret"));
+        assert_eq!(
+            url.as_str(),
+            format!("http://127.0.0.1:{port}/#code=abc123")
+        );
         let request = request.recv().unwrap();
         assert!(request.starts_with("POST /api/0/auth/code "), "{request}");
         assert!(
@@ -524,17 +569,50 @@ mod one_time_code_tests {
     fn a_server_without_the_endpoint_falls_back_to_the_token_url() {
         let (port, _) =
             serve_once("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-        let fallback = "http://localhost:5600/?token=s3cret".to_string();
-        assert_eq!(
-            dashboard_target(port, Some("s3cret"), fallback.clone()),
-            fallback
-        );
+        let fallback = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        assert_eq!(dashboard_target(&fallback, Some("s3cret")), fallback);
+    }
+
+    #[test]
+    fn every_open_mints_a_fresh_code_at_the_configured_address() {
+        let (port, requests) = serve("127.0.0.2:0", vec![
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"first1\"}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"second\"}",
+        ]);
+        let dashboard = crate::build_dashboard_url("127.0.0.2", port, Some("s3cret"));
+        for code in ["first1", "second"] {
+            let target = dashboard_target(&dashboard, Some("s3cret"));
+            assert_eq!(target.origin(), dashboard.origin());
+            assert_eq!(target.query(), None);
+            assert_eq!(target.fragment(), Some(format!("code={code}").as_str()));
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(request.starts_with("POST /api/0/auth/code HTTP/1.1\r\n"));
+            assert!(
+                request.contains(&format!("host: 127.0.0.2:{port}\r\n")),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_redirected_or_invalid_code_responses_keep_the_original_url() {
+        for response in [
+            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let (port, _) = serve_once(response);
+            let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+            assert_eq!(dashboard_target(&dashboard, Some("s3cret")), dashboard);
+        }
     }
 
     #[test]
     fn without_a_key_the_plain_url_is_used() {
-        let plain = "http://localhost:5600/".to_string();
-        assert_eq!(dashboard_target(1, None, plain.clone()), plain);
+        let plain = crate::build_dashboard_url("127.0.0.1", 1, None);
+        assert_eq!(dashboard_target(&plain, None), plain);
     }
 }
 
