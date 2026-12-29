@@ -23,6 +23,7 @@ use tauri_plugin_updater::UpdaterExt;
 mod autostart;
 mod autostart_entry;
 mod config_edit;
+mod dashboard;
 mod dirs;
 mod downloads;
 mod logging;
@@ -593,9 +594,7 @@ pub fn handle_first_run() {
                 .body("Welcome to Aw-Tauri! Click on the tray icon to launch the dashboard")
                 .show()
                 .expect("Failed to show first run notification");
-            if let Some(window) = app.webview_windows().get("main") {
-                window.show().expect("Failed to show main window");
-            }
+            dashboard::open(app);
         });
     }
 }
@@ -683,11 +682,7 @@ pub fn listen_for_lockfile() {
                             Err(e) => warn!("Failed to remove lock file: {e}"),
                         }
                         let app = get_app_handle();
-                        if let Some(window) = app.webview_windows().get("main") {
-                            if let Err(e) = window.show().and_then(|()| window.set_focus()) {
-                                warn!("Failed to show main window: {e}");
-                            }
-                        }
+                        dashboard::open(app);
                     }
                     Err(e) => {
                         warn!("File watcher exited: {}. Relaunching in 1s...", e);
@@ -2085,7 +2080,8 @@ pub fn run() {
                 // browser via the open_external Tauri command. This approach works reliably for
                 // SPA-generated links where on_navigation (which only fires for top-level
                 // webview navigations) would miss JS-driven internal route changes.
-                let download_destinations = Mutex::new(downloads::Destinations::default());
+                let download_destinations =
+                    std::sync::Arc::new(Mutex::new(downloads::Destinations::default()));
                 // Compare effective ports: HTTP and HTTPS both omit their default
                 // port from URL.port, but those defaults are different services.
                 let dashboard_host = dashboard_url.host_str().unwrap_or_default().to_string();
@@ -2096,12 +2092,17 @@ pub fn run() {
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
                     .to_string();
-                let _main_window = WebviewWindowBuilder::new(
+                let main_url = main_window_url(&listen_wait, dashboard_url);
+                let window_title = profile::window_title(&cli_args.profile);
+                // Runs each time the dashboard is opened, see dashboard.rs.
+                dashboard::init(Box::new(move |app| {
+                let download_destinations = download_destinations.clone();
+                WebviewWindowBuilder::new(
                     app,
-                    "main",
-                    tauri::WebviewUrl::External(main_window_url(&listen_wait, dashboard_url)),
+                    dashboard::WINDOW_LABEL,
+                    tauri::WebviewUrl::External(main_url.clone()),
                 )
-                .title(profile::window_title(&cli_args.profile))
+                .title(&window_title)
                 .inner_size(800.0, 600.0)
                 .zoom_hotkeys_enabled(true)
                 .visible(false)
@@ -2116,6 +2117,7 @@ pub fn run() {
                             match resolved {
                                 Ok(path) => {
                                     info!("Saving download to {}", path.display());
+                                    dashboard::download_started(&path);
                                     *destination = path;
                                     true
                                 }
@@ -2132,6 +2134,9 @@ pub fn run() {
                         }
                         tauri::webview::DownloadEvent::Finished { path, success, .. } => {
                             info!("Download finished: success={success} path={path:?}");
+                            if !dashboard::download_finished(path.as_deref()) {
+                                return true;
+                            }
                             if success && downloads::is_empty(path.as_deref()) {
                                 warn!("The downloaded file is empty");
                                 webview.app_handle().dialog()
@@ -2195,7 +2200,7 @@ pub fn run() {
                     .replace("__AW_DASHBOARD_HOST__", &dashboard_host),
                 )
                 .build()
-                .expect("Failed to create main window");
+                }));
                 let manager_state = if listen_wait == ListenWait::Failed {
                     manager::idle_manager(server_port)
                 } else {
@@ -2264,10 +2269,7 @@ pub fn run() {
                 app.on_menu_event(move |app, event| {
                     if event.id().0 == "open" {
                         trace!("system tray received a open click");
-                        let windows = app.webview_windows();
-                        let window = windows.get("main").expect("Main window not found");
-                        window.show().expect("Failed to show window");
-                        window.set_focus().expect("Failed to focus window");
+                        dashboard::open(app);
                     } else if event.id().0 == "quit" {
                         trace!("quit clicked!");
                         let mut state = manager_state
@@ -2319,9 +2321,7 @@ pub fn run() {
                     }
                 });
                 if user_config.autostart.enabled && !user_config.autostart.minimized {
-                    if let Some(window) = app.webview_windows().get("main") {
-                        window.show().expect("Failed to show main window");
-                    }
+                    dashboard::open(app.handle());
                 }
             }
 
@@ -2419,14 +2419,7 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = &event {
-                    api.prevent_close();
-                    window.hide().expect("Failed to hide main window");
-                }
-            }
-        })
+        .on_window_event(dashboard::on_window_event)
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             greet,
@@ -2437,8 +2430,15 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, event| {
+            // Closing the last window is not quitting: the app lives in the tray.
+            // `app.exit` and a restart carry a code.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
