@@ -3,7 +3,8 @@
 //! If both apps start at login, both sets of watchers write into the same
 //! buckets and time is counted twice (ActivityWatch/aw-tauri#388). The app that
 //! was switched on last owns the login entry, so once this app has registered
-//! itself it removes the classic app's entry of the same user and profile.
+//! itself it removes the classic app's entry of the same user and profile on
+//! Linux and Windows. macOS entries are left untouched: switching there is manual.
 //!
 //! An entry the user has switched off starts nothing and is left alone, and so
 //! are the entries of other profiles. The names mirror `aw_qt/autostart.py`.
@@ -77,7 +78,7 @@ fn notify(app: &AppHandle, partial: bool) {
 }
 
 /// Suffix of the classic app's entry names (`profile_suffix` in aw-qt).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn suffix(profile: &str) -> String {
     if profile::is_default(profile) {
         String::new()
@@ -143,117 +144,6 @@ fn release_linux(
     })();
     result.map_err(|e| format!("{}: {e}", user.display()))?;
     Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-fn release(profile: &str) -> ReleaseOutcome {
-    let Some(home) = dirs::home_dir() else {
-        return Err("home directory unavailable".to_string()).into();
-    };
-    release_macos(&home, profile, macos_entry_enabled).into()
-}
-
-/// Removing the plist takes effect at the next login. Never unload the agent:
-/// that would quit a classic app that is running.
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn release_macos(
-    home: &std::path::Path,
-    profile: &str,
-    enabled: impl FnOnce(&std::path::Path, &str, bool) -> Result<bool, String>,
-) -> Result<bool, String> {
-    let label = format!("net.activitywatch.aw-qt{}", suffix(profile));
-    let plist = home
-        .join("Library/LaunchAgents")
-        .join(format!("{label}.plist"));
-    let contents = match std::fs::read(&plist) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        other => other.map_err(|e| format!("{}: {e}", plist.display()))?,
-    };
-    // Both XML and binary plists are valid. A parse failure must preserve the
-    // entry rather than interpret unreadable state as permission to remove it.
-    let value = plist::Value::from_reader(std::io::Cursor::new(contents))
-        .map_err(|e| format!("{}: {e}", plist.display()))?;
-    let dict = value
-        .as_dictionary()
-        .ok_or_else(|| format!("{}: expected a plist dictionary", plist.display()))?;
-    if dict.get("Label").and_then(plist::Value::as_string) != Some(label.as_str()) {
-        return Err(format!("{}: unexpected LaunchAgent label", plist.display()));
-    }
-    let plist_enabled = match dict.get("Disabled") {
-        Some(plist::Value::Boolean(disabled)) => !disabled,
-        None => true,
-        Some(_) => return Err(format!("{}: invalid Disabled value", plist.display())),
-    };
-    if !enabled(&plist, &label, plist_enabled)? {
-        return Ok(false);
-    }
-    std::fs::remove_file(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
-    Ok(true)
-}
-
-/// System Settings stores approval separately from the plist. Query Apple's
-/// legacy-service API as well as launchd's persistent enable/disable override.
-#[cfg(target_os = "macos")]
-fn macos_entry_enabled(
-    path: &std::path::Path,
-    label: &str,
-    plist_enabled: bool,
-) -> Result<bool, String> {
-    use objc2::{msg_send, runtime::AnyClass};
-    use objc2_foundation::NSURL;
-
-    #[link(name = "ServiceManagement", kind = "framework")]
-    unsafe extern "C" {}
-
-    // SAFETY: getuid has no preconditions and does not change process state.
-    let uid = unsafe { libc::getuid() };
-    let output = std::process::Command::new("/bin/launchctl")
-        .args(["print-disabled", &format!("gui/{uid}")])
-        .output()
-        .map_err(|e| format!("launchctl print-disabled: {e}"))?;
-    if !output.status.success() {
-        return Err("could not read launchd disabled services".to_string());
-    }
-    let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
-    if !launchd_entry_enabled(text, label, plist_enabled)? {
-        return Ok(false);
-    }
-
-    // SMAppService arrived in macOS 13. Older systems keep the classic entry:
-    // without an approval query we cannot confirm that it is enabled.
-    let class = AnyClass::get(c"SMAppService").ok_or_else(|| {
-        "SMAppService is unavailable; leaving the classic entry alone".to_string()
-    })?;
-    let url = NSURL::from_file_path(path).ok_or_else(|| "invalid plist path".to_string())?;
-    // SAFETY: documented class method, NSURL argument and NSInteger result.
-    let status: isize = unsafe { msg_send![class, statusForLegacyURL: &*url] };
-    // SMAppServiceStatusEnabled is 1; other states are not evidence that
-    // the agent is allowed to start at login.
-    Ok(status == 1)
-}
-
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn launchd_entry_enabled(output: &str, label: &str, plist_enabled: bool) -> Result<bool, String> {
-    let body = output
-        .trim()
-        .strip_prefix("disabled services = {")
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| "unrecognized launchctl disabled-services output".to_string())?;
-    let key = format!("\"{label}\"");
-    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let (name, value) = line
-            .split_once(" => ")
-            .ok_or_else(|| "unrecognized launchctl disabled-services entry".to_string())?;
-        if name == key {
-            return match value {
-                "true" | "disabled" => Ok(false),
-                "false" | "enabled" => Ok(true),
-                _ => Err("unrecognized launchctl disabled-services state".to_string()),
-            };
-        }
-    }
-    // A launchd override takes precedence over the plist's Disabled key.
-    Ok(plist_enabled)
 }
 
 #[cfg(windows)]
@@ -349,7 +239,9 @@ fn release_windows(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+// macOS approval state and launchd overrides need native validation before we
+// can safely remove another app's login entry. Leave it alone on that platform.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn release(_profile: &str) -> ReleaseOutcome {
     ReleaseOutcome {
         released: false,
@@ -561,160 +453,49 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn removes_the_launch_agent_of_this_profile() {
-        let tmp = TempDir::new("macos");
-        let agents = tmp.0.join("Library/LaunchAgents");
-        let entry = agents.join("net.activitywatch.aw-qt.plist");
-        let research = agents.join("net.activitywatch.aw-qt-research.plist");
-        let active =
-            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>";
-        write(&entry, active);
-        write(&research, &active.replace("aw-qt", "aw-qt-research"));
-
-        let enabled = |_: &Path, _: &str, enabled: bool| Ok(enabled);
-        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(true));
-        assert!(!entry.exists());
-        assert!(research.exists());
-        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(false));
-
-        let off = active.replace("</dict>", "\n<key>Disabled</key>\n\t<true/>\n</dict>");
-        write(&entry, &off);
-        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(false));
-        assert!(entry.exists());
-        write(&entry, &off.replace("true", "false"));
-        assert_eq!(release_macos(&tmp.0, "default", enabled), Ok(true));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn preserves_disabled_binary_plist() {
-        let tmp = TempDir::new("macos-binary");
-        let entry = tmp
-            .0
-            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
-        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
-        let mut dict = plist::Dictionary::new();
-        dict.insert("Label".into(), "net.activitywatch.aw-qt".into());
-        dict.insert("Disabled".into(), true.into());
-        plist::Value::Dictionary(dict.clone())
-            .to_file_binary(&entry)
-            .unwrap();
-        let before = std::fs::read(&entry).unwrap();
-        assert_eq!(
-            release_macos(&tmp.0, "default", |_, _, enabled| {
-                assert!(!enabled);
-                Ok(enabled)
-            }),
-            Ok(false)
-        );
-        assert_eq!(std::fs::read(&entry).unwrap(), before);
-        // launchctl enable overrides Disabled=true without rewriting the plist.
-        assert_eq!(
-            release_macos(&tmp.0, "default", |_, label, enabled| {
-                launchd_entry_enabled(
-                    "disabled services = {\n\"net.activitywatch.aw-qt\" => false\n}",
-                    label,
-                    enabled,
-                )
-            }),
-            Ok(true)
-        );
-        assert!(!entry.exists());
-        dict.insert("Disabled".into(), false.into());
-        plist::Value::Dictionary(dict)
-            .to_file_binary(&entry)
-            .unwrap();
-        assert_eq!(
-            release_macos(&tmp.0, "default", |_, _, enabled| Ok(enabled)),
-            Ok(true)
-        );
-        assert!(!entry.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn preserves_unapproved_disabled_or_unknown_macos_entry() {
-        let tmp = TempDir::new("macos-approval");
-        let entry = tmp
-            .0
-            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
-        let active =
-            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>";
-        write(&entry, active);
-        assert_eq!(
-            release_macos(&tmp.0, "default", |path, label, _| {
-                assert_eq!(path, entry);
-                assert_eq!(label, "net.activitywatch.aw-qt");
-                Ok(false)
-            }),
-            Ok(false)
-        );
-        assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
-        assert!(release_macos(&tmp.0, "default", |_, _, _| Err("unavailable".into())).is_err());
-        assert_eq!(std::fs::read_to_string(&entry).unwrap(), active);
-
-        for invalid in [
-            "not a plist",
-            "<plist><dict><key>Label</key><string>other.agent</string></dict></plist>",
-            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string><key>Disabled</key><string>true</string></dict></plist>",
-        ] {
-            write(&entry, invalid);
-            assert!(release_macos(&tmp.0, "default", |_, _, _| panic!("invalid plist")).is_err());
-            assert_eq!(std::fs::read_to_string(&entry).unwrap(), invalid);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reads_launchd_override_for_exact_profile() {
-        let label = "net.activitywatch.aw-qt";
-        let disabled = "disabled services = {\n\t\"net.activitywatch.aw-qt\" => true\n}";
-        assert_eq!(launchd_entry_enabled(disabled, label, true), Ok(false));
-        assert_eq!(
-            launchd_entry_enabled(&disabled.replace("true", "disabled"), label, true),
-            Ok(false)
-        );
-        assert_eq!(
-            launchd_entry_enabled(&disabled.replace("true", "false"), label, true),
-            Ok(true)
-        );
-        assert_eq!(
-            launchd_entry_enabled(&disabled.replace("true", "false"), label, false),
-            Ok(true)
-        );
-        assert_eq!(
-            launchd_entry_enabled("disabled services = {\n}", label, false),
-            Ok(false)
-        );
-        assert_eq!(
-            launchd_entry_enabled(disabled, "net.activitywatch.aw-qt-research", true),
-            Ok(true)
-        );
-        for unknown in ["", "permission denied", "disabled services = {\ninvalid\n}"] {
-            assert!(launchd_entry_enabled(unknown, label, true).is_err());
-        }
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
-    fn native_approval_query_preserves_an_unregistered_fixture() {
-        let tmp = TempDir::new("macos-native");
-        let entry = tmp
-            .0
-            .join("Library/LaunchAgents/net.activitywatch.aw-qt.plist");
-        write(
-            &entry,
-            "<plist><dict><key>Label</key><string>net.activitywatch.aw-qt</string></dict></plist>",
-        );
-        let result = macos_entry_enabled(&entry, "net.activitywatch.aw-qt", true);
-        if objc2::runtime::AnyClass::get(c"SMAppService").is_some() {
-            assert_eq!(result, Ok(false));
-        } else {
-            assert!(result.is_err());
+    fn macos_takeover_leaves_classic_entries_untouched() {
+        // Exercise the real environment-reading entry point in a child with
+        // an isolated home, never the developer's LaunchAgents directory.
+        if std::env::var_os("AW_TAURI_TEST_MACOS_NO_TAKEOVER").is_some() {
+            let home = dirs::home_dir().expect("isolated home");
+            for profile in ["default", "research"] {
+                assert_eq!(
+                    release(profile),
+                    ReleaseOutcome {
+                        released: false,
+                        error: None,
+                    }
+                );
+            }
+            for name in ["aw-qt", "aw-qt-research"] {
+                let entry = home.join(format!(
+                    "Library/LaunchAgents/net.activitywatch.{name}.plist"
+                ));
+                assert_eq!(std::fs::read_to_string(entry).unwrap(), "unchanged");
+            }
+            return;
         }
-        assert!(entry.exists());
+        let tmp = TempDir::new("macos-no-takeover");
+        for name in ["aw-qt", "aw-qt-research"] {
+            write(
+                &tmp.0.join(format!(
+                    "Library/LaunchAgents/net.activitywatch.{name}.plist"
+                )),
+                "unchanged",
+            );
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "classic_autostart::tests::macos_takeover_leaves_classic_entries_untouched",
+            ])
+            .env("HOME", &tmp.0)
+            .env("AW_TAURI_TEST_MACOS_NO_TAKEOVER", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     /// Deletes the test's registry values, also when an assertion fails.

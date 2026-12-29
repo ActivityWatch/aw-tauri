@@ -302,12 +302,12 @@ The Linux port-conflict smoke test runs a built binary against a local test serv
 
 If another application owns the server port, aw-tauri shows a dialog that says so, and exits when you close it. When the local `/api/0/info` endpoint identifies an ActivityWatch server, the dialog suggests quitting the other instance (such as aw-qt). Otherwise, it suggests stopping the application or choosing a different `--port`. The same dialog appears if a server takes the port while aw-tauri is starting. Mini mode has no window, so it sends the same text as a notification.
 
-If this happens at login, both apps are set to start. Turn on "Start at login" in the app you want to keep: aw-tauri then removes aw-qt's startup entry of the same profile and shows a notification. An entry you have switched off yourself is left alone. On first start, if aw-tauri cannot confirm its own login entry, it also leaves aw-qt's entry alone rather than risk disabling the only working entry. An aw-qt release that does not do the same for aw-tauri leaves both entries on, so to go back to it, also turn off "Start at login" in aw-tauri.
+If this happens at login, both apps are set to start. On Linux and Windows, turn on "Start at login" in the app you want to keep: aw-tauri then removes aw-qt's startup entry of the same profile and shows a notification. An entry you have switched off yourself is left alone. On first start, if aw-tauri cannot confirm its own login entry, it also leaves aw-qt's entry alone rather than risk disabling the only working entry. An aw-qt release that does not do the same for aw-tauri leaves both entries on, so to go back to it, also turn off "Start at login" in aw-tauri.
 
-On macOS, takeover also requires confirmation that the classic entry is allowed
-in System Settings and has no disabled launchd override. If that state cannot
-be read (including on macOS older than 13), its plist is preserved; turn off
-the classic app's "Start at login" setting yourself in that case.
+On macOS, aw-tauri leaves the classic app's login entries untouched. Turn off
+"Start at login" in the app you do not want before enabling it in the other
+app. Automatic takeover on macOS is deferred until approval state, launchd
+overrides and actual login behavior have been validated natively.
 
 ### Modules not discovered
 
