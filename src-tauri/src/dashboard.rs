@@ -24,6 +24,9 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 static LAST_PAGE: Mutex<Option<Url>> = Mutex::new(None);
 /// Exports that are being saved right now.
 static SAVING: AtomicUsize = AtomicUsize::new(0);
+/// Exports the page is still fetching from the server. The web UI holds the whole
+/// file before it starts the download, so until then the app sees no download.
+static FETCHING: AtomicUsize = AtomicUsize::new(0);
 /// A close that hid the dashboard until its exports finish.
 static CLOSE_AFTER_DOWNLOADS: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +58,7 @@ pub fn open(app: &AppHandle) {
                 Some(window) => window,
                 None => {
                     CLOSING.store(false, Ordering::SeqCst);
+                    FETCHING.store(0, Ordering::SeqCst);
                     let Some(build) = BUILDER.get() else {
                         warn!("The dashboard was opened before the server was ready");
                         return;
@@ -167,9 +171,52 @@ impl Downloads {
     }
 }
 
+/// Whether closing the window now would lose an export.
+fn exporting() -> bool {
+    SAVING.load(Ordering::SeqCst) > 0 || FETCHING.load(Ordering::SeqCst) > 0
+}
+
+/// Tells the app how many exports the page is fetching. A page counts one until its
+/// download had time to start, so that there is no gap between the two.
+pub const EXPORT_SCRIPT: &str = r#"
+(function () {
+    if (window.top !== window) { return; }
+    var fetching = 0;
+    function tell() {
+        window.__TAURI_INTERNALS__.invoke('exports_fetching', { count: fetching }).catch(function () {});
+    }
+    var open = XMLHttpRequest.prototype.open;
+    var send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+        var path = new URL(url, location.href).pathname;
+        this.__awExport = /^\/api\/0\/(buckets\/[^/]+\/)?export(\/|$)/.test(path);
+        return open.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+        if (this.__awExport) {
+            this.__awExport = false;
+            fetching += 1;
+            tell();
+            this.addEventListener('loadend', function () {
+                setTimeout(function () { fetching -= 1; tell(); }, 5000);
+            }, { once: true });
+        }
+        return send.apply(this, arguments);
+    };
+    // A reload ends the exports of the page before it.
+    window.addEventListener('DOMContentLoaded', tell);
+})();
+"#;
+
+/// Called by [`EXPORT_SCRIPT`]. Runs on the main thread, like the window events.
+#[tauri::command]
+pub fn exports_fetching(app: AppHandle, count: usize) {
+    FETCHING.store(count, Ordering::SeqCst);
+    downloads_finished(&app);
+}
+
 fn take_pending_close() -> bool {
-    let close =
-        SAVING.load(Ordering::SeqCst) == 0 && CLOSE_AFTER_DOWNLOADS.swap(false, Ordering::SeqCst);
+    let close = !exporting() && CLOSE_AFTER_DOWNLOADS.swap(false, Ordering::SeqCst);
     if close {
         // close() queues CloseRequested; block a show before that event arrives.
         CLOSING.store(true, Ordering::SeqCst);
@@ -210,7 +257,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
     if let WindowEvent::CloseRequested { api, .. } = event {
-        if SAVING.load(Ordering::SeqCst) > 0 {
+        if exporting() {
             info!("An export is still being saved: hiding the dashboard instead of closing it");
             api.prevent_close();
             defer_close();
@@ -232,7 +279,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 #[cfg(test)]
 mod tests {
     use super::{
-        defer_close, resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, CLOSING, SAVING,
+        defer_close, resume, take_pending_close, Downloads, CLOSE_AFTER_DOWNLOADS, CLOSING,
+        FETCHING, SAVING,
     };
     use std::sync::atomic::Ordering;
     use tauri::Url;
@@ -293,6 +341,18 @@ mod tests {
             !CLOSING.load(Ordering::SeqCst),
             "a prevented close must allow reopening"
         );
+        assert!(!take_pending_close());
+        assert!(asked.finished(true));
+        assert!(take_pending_close());
+        CLOSING.store(false, Ordering::SeqCst);
+
+        // The page still fetches an export: no download has started yet.
+        FETCHING.store(1, Ordering::SeqCst);
+        defer_close();
+        assert!(!take_pending_close());
+        // The download starts before the page stops counting.
+        asked.started();
+        FETCHING.store(0, Ordering::SeqCst);
         assert!(!take_pending_close());
         assert!(asked.finished(true));
         assert!(take_pending_close());

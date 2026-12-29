@@ -2107,6 +2107,7 @@ pub fn run() {
                 .inner_size(800.0, 600.0)
                 .zoom_hotkeys_enabled(true)
                 .visible(false)
+                .initialization_script(dashboard::EXPORT_SCRIPT)
                 .on_download(move |webview, event| {
                     match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
@@ -2428,6 +2429,7 @@ pub fn run() {
             greet,
             open_external,
             show_message,
+            dashboard::exports_fetching,
             restart_app,
             close_update_progress,
             get_autostart_enabled,
