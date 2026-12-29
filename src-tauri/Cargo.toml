@@ -63,6 +63,7 @@ png = "0.17.16"
 quick-xml = "0.42"
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.9"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = ["process", "signal"] }

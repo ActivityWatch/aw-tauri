@@ -41,11 +41,11 @@ pub fn take_over(app: &AppHandle) {
     match (outcome.released, outcome.error) {
         (true, None) => {
             log::info!("Removed the classic app's login entry; this app starts at login instead");
-            notify(app);
+            notify(app, false);
         }
         (true, Some(e)) => {
             log::warn!("Partially removed the classic app's login entry; remaining error: {e}");
-            notify(app);
+            notify(app, true);
         }
         (false, None) => {}
         (false, Some(e)) => log::warn!("Failed to remove the classic app's login entry: {e}"),
@@ -56,16 +56,22 @@ const TAKEOVER_MESSAGE: &str =
     "This app starts at login instead. With both, your time would be counted twice. \
      To go back, turn off \"Start at login\" in this app, then turn on \"Start at login\" in the classic app.";
 
-fn notify(app: &AppHandle) {
+fn notify(app: &AppHandle, partial: bool) {
     use tauri_plugin_notification::NotificationExt;
 
-    if let Err(e) = app
-        .notification()
-        .builder()
-        .title("The classic ActivityWatch no longer starts at login")
-        .body(TAKEOVER_MESSAGE)
-        .show()
-    {
+    let (title, body) = if partial {
+        (
+            "Both ActivityWatch apps may still start at login",
+            "Some classic app login entries could not be removed. Turn off \
+             \"Start at login\" in the classic app to prevent both apps from starting.",
+        )
+    } else {
+        (
+            "The classic ActivityWatch no longer starts at login",
+            TAKEOVER_MESSAGE,
+        )
+    };
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
         log::warn!("Failed to show the login entry notification: {e}");
     }
 }
@@ -121,19 +127,20 @@ fn release_linux(
         return Ok(false);
     }
 
-    // Remove first: writing through a user entry that is a symlink would change
-    // the file it points to.
-    let removed = match std::fs::remove_file(&user) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
-    let result = removed.and_then(|()| {
+    let result = (|| {
         if system.is_none() {
-            return Ok(());
+            return std::fs::remove_file(&user);
         }
         std::fs::create_dir_all(config_home.join("autostart"))?;
-        std::fs::write(&user, "[Desktop Entry]\nHidden=true\n")
-    });
+        // Prepare the mask before replacing the entry, so a failed write leaves
+        // it untouched. Rename replaces a symlink, without changing its target.
+        use std::io::Write;
+        let mut mask = tempfile::NamedTempFile::new_in(config_home.join("autostart"))?;
+        mask.write_all(b"[Desktop Entry]\nHidden=true\n")?;
+        mask.as_file().sync_all()?;
+        mask.persist(&user).map_err(|e| e.error)?;
+        Ok(())
+    })();
     result.map_err(|e| format!("{}: {e}", user.display()))?;
     Ok(true)
 }
@@ -422,6 +429,54 @@ mod tests {
         const HIDDEN: &str = "[Desktop Entry]\nHidden=true\n";
 
         #[test]
+        fn failed_mask_write_preserves_the_original_entry() {
+            if let Some(root) = std::env::var_os("AW_TAURI_TEST_MASK_WRITE_FAILURE") {
+                let root = PathBuf::from(root);
+                // Restrict only this child: force a real write failure after
+                // successful file creation, as on a full filesystem.
+                let mut original = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                unsafe {
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut original), 0);
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    let limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: original.rlim_max,
+                    };
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+                }
+                let result = release_linux(&root.join("home"), &[root.join("xdg")], "default");
+                // Restore before the test harness writes to a redirected log.
+                unsafe {
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &original), 0);
+                }
+                assert!(result.is_err());
+                assert_eq!(
+                    std::fs::read_to_string(root.join("home/autostart/aw-qt.desktop")).unwrap(),
+                    ACTIVE
+                );
+                assert_eq!(
+                    std::fs::read_dir(root.join("home/autostart"))
+                        .unwrap()
+                        .count(),
+                    1
+                );
+                return;
+            }
+            let tmp = TempDir::new("mask-write-failure");
+            write(&tmp.0.join("home/autostart/aw-qt.desktop"), ACTIVE);
+            write(&tmp.0.join("xdg/autostart/aw-qt.desktop"), ACTIVE);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "classic_autostart::tests::linux::failed_mask_write_preserves_the_original_entry"])
+                .env("AW_TAURI_TEST_MASK_WRITE_FAILURE", &tmp.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        #[test]
         fn removes_the_users_entry_and_only_of_this_profile() {
             let tmp = TempDir::new("user");
             let entry = tmp.0.join("autostart/aw-qt.desktop");
@@ -470,6 +525,18 @@ mod tests {
             // An active user file next to it must be masked too, not deleted.
             write(&entry, ACTIVE);
             assert_eq!(release_linux(&home, &dirs, "default"), Ok(true));
+            assert_eq!(std::fs::read_to_string(&entry).unwrap(), HIDDEN);
+
+            let target = tmp.0.join("shared.desktop");
+            write(&target, ACTIVE);
+            std::fs::remove_file(&entry).unwrap();
+            std::os::unix::fs::symlink(&target, &entry).unwrap();
+            assert_eq!(release_linux(&home, &dirs, "default"), Ok(true));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), ACTIVE);
+            assert!(!std::fs::symlink_metadata(&entry)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             assert_eq!(std::fs::read_to_string(&entry).unwrap(), HIDDEN);
         }
     }
