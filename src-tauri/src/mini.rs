@@ -73,9 +73,9 @@ pub fn run() {
     let notify_datastore = server_state.datastore.clone();
     let notify_opt_in = crate::read_notify_enabled(&notify_datastore);
     manager::set_supporter(crate::read_supporter(&notify_datastore));
-    let rocket_handle = tauri::async_runtime::spawn(
-        aw_server::endpoints::build_rocket(server_state, aw_config).launch(),
-    );
+    let (bound_tx, bound_rx) = mpsc::channel();
+    let rocket_handle =
+        tauri::async_runtime::spawn(crate::run_server(server_state, aw_config, bound_tx));
     info!("{}", startup_message(&dashboard_url));
 
     #[allow(unused_mut)]
@@ -125,7 +125,12 @@ pub fn run() {
         }
     });
 
-    let manager_state = manager::start_manager_with_events(server_port, manager_tx, notify_opt_in);
+    let listen_wait = crate::wait_for_listening(&bound_rx, crate::LISTEN_TIMEOUT);
+    let manager_state = if listen_wait == crate::ListenWait::Failed {
+        manager::idle_manager(server_port)
+    } else {
+        manager::start_manager_with_events(server_port, manager_tx, notify_opt_in)
+    };
     let mut modules = {
         let state = manager_state
             .lock()
@@ -421,13 +426,13 @@ mod log_tests {
 
     #[test]
     fn startup_message_does_not_log_the_api_token() {
-        let url = crate::build_dashboard_url(5600, Some("s3cret-api-key"));
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret-api-key"));
         let message = startup_message(&url);
         assert!(
             !message.contains("s3cret-api-key"),
             "mini-mode startup log line leaks the API token: {message}"
         );
-        assert!(message.contains("http://localhost:5600/"), "{message}");
+        assert!(message.contains("http://127.0.0.1:5600/"), "{message}");
     }
 }
 

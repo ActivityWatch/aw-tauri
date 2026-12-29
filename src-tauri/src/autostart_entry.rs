@@ -501,6 +501,30 @@ fn windows_registered_executable(app_name: &str) -> Option<String> {
     command_executable(&key.get_value::<String, _>(app_name).ok()?)
 }
 
+/// A folder above `path` that every user may write to, such as `/tmp`.
+///
+/// What is there now can be gone after a restart, and another user can then put
+/// a program at the same path. A login entry must not point there unless the user
+/// asked for it. The sticky bit doesn't help once the file is gone.
+#[cfg(unix)]
+pub fn shared_writable_parent(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A link can lead into such a folder or lie in one, so check both paths.
+    let resolved = path.canonicalize().ok();
+    std::iter::once(path)
+        .chain(resolved.as_deref())
+        .flat_map(|path| path.ancestors().skip(1))
+        .find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o002 != 0))
+        .map(Path::to_path_buf)
+}
+
+/// Windows folders carry no such mode bits.
+#[cfg(not(unix))]
+pub fn shared_writable_parent(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1064,6 +1088,46 @@ mod tests {
             &executable,
             Path::new("/Applications/Activity Watch/aw-tauri")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_every_user_can_write_to_is_found_above_the_program() {
+        use super::shared_writable_parent;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Not below temp_home(): the folders above that are shared themselves.
+        let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("target")
+            .join(format!("shared-parent-{}", std::process::id()));
+        let shared = root.join("shared");
+        let private = root.join("private");
+        std::fs::create_dir_all(shared.join("aw")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        let chmod = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Whatever the umask is. Sticky like /tmp.
+        for dir in [&root, &private, &shared.join("aw")] {
+            chmod(dir, 0o755);
+        }
+        chmod(&shared, 0o1777);
+        let before = shared_writable_parent(&private.join("aw-tauri"));
+        std::fs::write(shared.join("aw/aw-tauri"), "").unwrap();
+        std::os::unix::fs::symlink(shared.join("aw/aw-tauri"), private.join("link")).unwrap();
+
+        let direct = shared_writable_parent(&shared.join("aw/aw-tauri"));
+        let not_there = shared_writable_parent(&shared.join("gone/aw-tauri"));
+        let through_link = shared_writable_parent(&private.join("link"));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(direct, Some(shared.clone()));
+        assert_eq!(not_there, Some(shared.clone()));
+        assert_eq!(shared_writable_parent(Path::new("/usr/bin/env")), None);
+        // A checkout below /tmp is itself in a shared folder.
+        if before.is_none() {
+            assert_eq!(through_link, Some(shared));
+        }
     }
 
     fn temp_home() -> PathBuf {

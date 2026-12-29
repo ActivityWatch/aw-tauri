@@ -93,8 +93,16 @@ pub fn is_default(profile: &str) -> bool {
 }
 
 /// Publish the profile to this process and its children.
+///
+/// The default profile is published by leaving the variable unset: aw-core (Python)
+/// takes any value as the name of a separate instance, so with `default` the Python
+/// watchers read their settings from `activitywatch-default/` instead of `activitywatch/`.
 pub fn export_profile(profile: &str) {
-    std::env::set_var(ENV_VAR, profile);
+    if is_default(profile) {
+        std::env::remove_var(ENV_VAR);
+    } else {
+        std::env::set_var(ENV_VAR, profile);
+    }
 }
 
 /// Profile currently exported (or `"default"` if unset/invalid).
@@ -179,6 +187,15 @@ pub fn single_instance_dbus_id(profile: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_profile_is_published_as_no_variable() {
+        // Only the default is exported here: the environment is shared with the other
+        // tests, and they see the default profile either way.
+        export_profile(DEFAULT_PROFILE);
+        assert_eq!(std::env::var_os(ENV_VAR), None);
+        assert_eq!(current_profile(), DEFAULT_PROFILE);
+    }
 
     #[test]
     fn test_validate_profile() {

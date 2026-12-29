@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{create_dir_all, remove_file, OpenOptions};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -636,9 +636,19 @@ fn dialog_text(text: String) -> String {
     }
 }
 
-fn build_dashboard_url(port: u16, api_key: Option<&str>) -> Url {
+/// The dashboard URL names the address the server listens on. `localhost` resolves to `::1`
+/// first, which an IPv4 server leaves free: another user of the computer could listen there,
+/// show their own page and receive the token. The same goes for `127.0.0.1` if the server is
+/// set to one other address.
+fn build_dashboard_url(address: &str, port: u16, api_key: Option<&str>) -> Url {
+    let host = match address.parse() {
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => "[::1]".to_string(),
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => ip.to_string(),
+        _ => "127.0.0.1".to_string(),
+    };
     let mut url =
-        Url::parse(&format!("http://localhost:{port}/")).expect("Failed to parse localhost url");
+        Url::parse(&format!("http://{host}:{port}/")).expect("Failed to parse dashboard url");
 
     if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
         url.query_pairs_mut().append_pair("token", api_key);
@@ -1413,11 +1423,16 @@ fn run_daemon() {
 
     // Spawn Rocket first so it begins binding the port before watchers start
     // connecting — matches the GUI path ordering (spawn then start_manager)
-    let rocket_handle = rt.spawn(build_rocket(server_state, aw_config).launch());
+    let (bound_tx, bound_rx) = mpsc::channel();
+    let rocket_handle = rt.spawn(run_server(server_state, aw_config, bound_tx));
 
-    // Start module manager after Rocket is already starting up.
+    // Start module manager once the server is listening.
     // Pass the CLI-computed port so --testing and --port are respected.
-    let manager_state = manager::start_manager_with_notify(port, daemon_notify_enabled);
+    let manager_state = if wait_for_listening(&bound_rx, LISTEN_TIMEOUT) == ListenWait::Failed {
+        manager::idle_manager(port)
+    } else {
+        manager::start_manager_with_notify(port, daemon_notify_enabled)
+    };
 
     // Wait for server shutdown (Rocket handles SIGINT/SIGTERM cleanly)
     // Use match instead of expect so that stop_modules() always runs —
@@ -1452,18 +1467,55 @@ fn run_daemon() {
     }
 }
 
-/// Show why startup failed in a dialog, and exit once it is dismissed.
+const COULD_NOT_START: &str = "ActivityWatch could not start";
+
+/// How the app ends once the server task has: `Ok` with the exit code after a
+/// shutdown somebody asked for, `Err` with a dialog title and the reason if the
+/// server failed.
+fn server_outcome<T>(
+    port: u16,
+    ended: Result<Result<T, rocket::Error>, impl std::fmt::Debug + std::fmt::Display>,
+) -> Result<i32, (&'static str, server_error::StartupError)> {
+    use rocket::{error::ErrorKind, futures::FutureExt};
+
+    let error = match ended {
+        Ok(Ok(_)) => {
+            info!("Server shut down, exiting");
+            return Ok(0);
+        }
+        Ok(Err(e)) => e,
+        Err(join_err) => {
+            error!("Rocket task panicked: {join_err:?}");
+            let reason = format!("ActivityWatch server stopped unexpectedly: {join_err}");
+            return Err(("ActivityWatch Error", reason.into()));
+        }
+    };
+    error!("Server exited with error: {error:?}");
+    // Rocket reports every error after launch as `Shutdown`, also when a requested
+    // shutdown only ran out of time with a connection still busy. Waiting for a
+    // click then would hold up a logout.
+    let title = match error.kind() {
+        ErrorKind::Shutdown(server, _) if server.shutdown().now_or_never().is_some() => {
+            return Ok(1);
+        }
+        ErrorKind::Shutdown(..) => "ActivityWatch Error",
+        _ => COULD_NOT_START,
+    };
+    Err((title, server_error::StartupError::from_launch(port, &error)))
+}
+
+/// Show why the server failed in a dialog, and exit once it is dismissed.
 ///
 /// Not a notification: somebody who just started the app must see the reason, and
 /// a notification can be missed or switched off.
-fn show_server_error(app: &AppHandle, failure: server_error::StartupError) {
+fn show_server_error(app: &AppHandle, title: &str, failure: server_error::StartupError) {
     error!("{failure}");
     let app = app.clone();
     app.clone()
         .dialog()
         .message(dialog_text(failure.to_string()))
         .kind(MessageDialogKind::Error)
-        .title("ActivityWatch could not start")
+        .title(title)
         .show(move |_| app.exit(1));
 }
 
@@ -1535,7 +1587,7 @@ pub(crate) fn prepare_aw_server(
     if dashboard_api_key.is_some() {
         info!("Bootstrapping aw-webui API token into dashboard URL");
     }
-    let dashboard_url = build_dashboard_url(port, dashboard_api_key);
+    let dashboard_url = build_dashboard_url(&aw_config.address, port, dashboard_api_key);
     Ok((dashboard_url, server_state, aw_config, db_path))
 }
 
@@ -1568,6 +1620,9 @@ async fn run_server(
     rocket.launch().await.map(|_| ())
 }
 
+/// How long startup waits for the server to listen before it goes on without knowing.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Result of waiting for the server to bind its listener.
 #[derive(Debug, PartialEq, Eq)]
 enum ListenWait {
@@ -1586,11 +1641,38 @@ fn wait_for_listening(bound: &mpsc::Receiver<()>, timeout: Duration) -> ListenWa
             ListenWait::Failed
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!(
-                "Server did not start listening within {timeout:?}; refreshing an existing login entry, first-run registration waits for the next start"
-            );
+            warn!("Server did not start listening within {timeout:?}");
             ListenWait::TimedOut
         }
+    }
+}
+
+/// Permissions for a dashboard at the server's own address. The bundled
+/// `remote-external-links` capability covers only `127.0.0.1`, and a wildcard
+/// host there would give the same commands to every other server.
+fn dashboard_capability(dashboard_url: &Url) -> Option<String> {
+    let host = dashboard_url.host_str()?;
+    if host == "127.0.0.1" {
+        return None;
+    }
+    let mut capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/remote-external-links.json"))
+            .expect("the bundled capability is valid JSON");
+    let port = dashboard_url.port_or_known_default()?;
+    // A bare colon starts a named group in a URL pattern.
+    let host = host.replace(':', "\\:");
+    capability["identifier"] = "remote-external-links-own-address".into();
+    capability["remote"]["urls"] = serde_json::json!([format!("http://{host}:{port}/*")]);
+    Some(capability.to_string())
+}
+
+/// What the main window loads. If our server failed to start, another program may
+/// have the port: it must not get the dashboard URL, which can carry the API key,
+/// nor show its page in our window. The app then only explains itself and exits.
+fn main_window_url(listen_wait: &ListenWait, dashboard_url: Url) -> Url {
+    match listen_wait {
+        ListenWait::Failed => Url::parse("about:blank").expect("about:blank is a valid URL"),
+        ListenWait::Listening | ListenWait::TimedOut => dashboard_url,
     }
 }
 
@@ -1942,7 +2024,11 @@ pub fn run() {
                         Err(message) => {
                             // Exit only once the dialog is dismissed. Panicking here killed
                             // the process before the dialog ever appeared.
-                            show_server_error(app.handle(), message);
+                            show_server_error(
+                                app.handle(),
+                                COULD_NOT_START,
+                                message,
+                            );
                             return Ok(());
                         }
                     };
@@ -1967,7 +2053,8 @@ pub fn run() {
                 let (bound_tx, bound_rx) = mpsc::channel();
                 let rocket_handle =
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
-                match wait_for_listening(&bound_rx, Duration::from_secs(30)) {
+                let listen_wait = wait_for_listening(&bound_rx, LISTEN_TIMEOUT);
+                match listen_wait {
                     ListenWait::Listening => autostart::sync_from_config(app.handle()),
                     ListenWait::Failed => {}
                     ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
@@ -1980,6 +2067,10 @@ pub fn run() {
                 let download_destinations = Mutex::new(downloads::Destinations::default());
                 // Compare effective ports: HTTP and HTTPS both omit their default
                 // port from URL.port, but those defaults are different services.
+                let dashboard_host = dashboard_url.host_str().unwrap_or_default().to_string();
+                if let Some(capability) = dashboard_capability(&dashboard_url) {
+                    app.add_capability(capability)?;
+                }
                 let dashboard_port = dashboard_url
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
@@ -1987,7 +2078,7 @@ pub fn run() {
                 let _main_window = WebviewWindowBuilder::new(
                     app,
                     "main",
-                    tauri::WebviewUrl::External(dashboard_url),
+                    tauri::WebviewUrl::External(main_window_url(&listen_wait, dashboard_url)),
                 )
                 .title(profile::window_title(&cli_args.profile))
                 .inner_size(800.0, 600.0)
@@ -2050,14 +2141,15 @@ pub fn run() {
                         // javascript: pseudo-links are not real navigation targets; let
                         // the page's own handlers run instead of handing them to the OS opener.
                         if (el.protocol === 'javascript:') { return; }
-                        // Only exact local hosts at the dashboard's port stay here. Parsed
+                        // Only the dashboard's own host and port stay here, not localhost,
+                        // which can be another program (see build_dashboard_url). Parsed
                         // hosts, not a URL prefix: localhost.example.com and
                         // localhost@evil.example are external. Parsed port too: no other
                         // local service is reachable from a dashboard link, so a stray
                         // http://localhost:9999/ belongs in the browser.
                         var effectivePort = el.port || (el.protocol === 'https:' ? '443' : '80');
                         var localHttp = (el.protocol === 'http:' || el.protocol === 'https:') &&
-                            (el.hostname === 'localhost' || el.hostname === '127.0.0.1') &&
+                            el.hostname === '__AW_DASHBOARD_HOST__' &&
                             effectivePort === '__AW_DASHBOARD_PORT__';
                         if (!localHttp && el.protocol !== 'tauri:' && el.protocol !== 'about:') {
                             e.preventDefault();
@@ -2066,14 +2158,16 @@ pub fn run() {
                         }
                     }, true);
                     "#
-                    .replace("__AW_DASHBOARD_PORT__", &dashboard_port),
+                    .replace("__AW_DASHBOARD_PORT__", &dashboard_port)
+                    .replace("__AW_DASHBOARD_HOST__", &dashboard_host),
                 )
                 .build()
                 .expect("Failed to create main window");
-                let manager_state = manager::start_manager_with_notify(
-                    server_port,
-                    notify_enabled,
-                );
+                let manager_state = if listen_wait == ListenWait::Failed {
+                    manager::idle_manager(server_port)
+                } else {
+                    manager::start_manager_with_notify(server_port, notify_enabled)
+                };
                 app.manage(RestartState {
                     manager: manager_state.clone(),
                     datastore: notify_datastore.clone(),
@@ -2085,32 +2179,16 @@ pub fn run() {
                 let server_app = app.handle().clone();
                 let shutdown_datastore = notify_datastore.clone();
                 tauri::async_runtime::spawn(async move {
-                    let failure = match rocket_handle.await {
-                        Ok(Ok(_)) => {
-                            info!("Server shut down, exiting");
-                            None
-                        }
-                        Ok(Err(e)) => {
-                            error!("Server exited with error: {e:?}");
-                            Some(server_error::StartupError::from_launch(server_port, &e))
-                        }
-                        Err(join_err) => {
-                            error!("Rocket task panicked: {join_err:?}");
-                            Some(format!("ActivityWatch server stopped unexpectedly: {join_err}").into())
-                        }
-                    };
+                    let outcome = server_outcome(server_port, rocket_handle.await);
                     if let Ok(mut state) = server_manager_state.lock() {
                         state.stop_modules();
                     }
                     close_datastore(&shutdown_datastore);
-                    if let Some(failure) = failure {
-                        if failure.is_port_conflict() {
-                            show_server_error(&server_app, failure);
-                        } else {
-                            server_app.exit(1);
-                        }
-                    } else {
-                        server_app.exit(0);
+                    match outcome {
+                        Ok(code) => server_app.exit(code),
+                        // Any failure, not only a taken port: the app must not
+                        // vanish without a word.
+                        Err((title, failure)) => show_server_error(&server_app, title, failure),
                     }
                 });
 
@@ -2334,9 +2412,9 @@ mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
         default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, run_server, update_prompt_body,
-        wait_for_listening, with_installer_update_opt_out, write_first_run_config, AWConfig,
-        ListenWait, ServerState, UserConfig,
+        parse_config_bytes, rejected_launch_message, run_server, server_outcome,
+        update_prompt_body, wait_for_listening, with_installer_update_opt_out,
+        write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2603,6 +2681,69 @@ mod tests {
     }
 
     #[test]
+    fn every_server_failure_is_explained() {
+        type Ended = Result<Result<(), rocket::Error>, String>;
+        let launch: Ended = Ok(Err(rocket::error::ErrorKind::Io(std::io::Error::other(
+            "too many open files",
+        ))
+        .into()));
+        let (title, failure) = server_outcome(5600, launch).unwrap_err();
+        assert_eq!(title, "ActivityWatch could not start");
+        assert!(failure.to_string().contains("too many open files"));
+
+        // It may have been running for hours: not "could not start".
+        let panicked: Ended = Err("task 7 panicked".to_string());
+        let (title, failure) = server_outcome(5600, panicked).unwrap_err();
+        assert_eq!(title, "ActivityWatch Error");
+        assert!(failure.to_string().contains("task 7 panicked"));
+    }
+
+    #[test]
+    fn a_requested_shutdown_never_waits_for_a_dialog() {
+        use rocket::fairing::AdHoc;
+        type Ended<T> = Result<Result<T, rocket::Error>, String>;
+
+        let clean: Ended<()> = Ok(Ok(()));
+        assert_eq!(server_outcome(5600, clean).ok(), Some(0));
+
+        // A request that is still busy when the grace period is over makes
+        // Rocket report the shutdown as failed.
+        let mut config = rocket::Config {
+            port: 0,
+            log_level: rocket::config::LogLevel::Off,
+            ..rocket::Config::debug_default()
+        };
+        config.shutdown.grace = 0;
+        config.shutdown.mercy = 0;
+        let server = rocket::custom(config)
+            .attach(AdHoc::on_liftoff("client", |rocket| {
+                let port = rocket.config().port;
+                Box::pin(async move {
+                    std::thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                        client
+                            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                            .unwrap();
+                        let _ = client.read(&mut [0]);
+                    });
+                })
+            }))
+            .attach(AdHoc::on_request("busy", |request, _| {
+                request.rocket().shutdown().notify();
+                std::thread::sleep(Duration::from_secs(3));
+                Box::pin(async {})
+            }));
+        let ended = rocket::execute(server.launch());
+        assert!(matches!(
+            ended.as_ref().map_err(|e| e.kind()),
+            Err(rocket::error::ErrorKind::Shutdown(..))
+        ));
+        let ended: Ended<_> = Ok(ended);
+        assert_eq!(server_outcome(5600, ended).ok(), Some(1));
+    }
+
+    #[test]
     fn startup_file_read_uses_defaults_for_utf16_and_loads_utf8() {
         let mut config = UserConfig::default();
         config.port = 5699;
@@ -2685,6 +2826,18 @@ mod tests {
         );
         drop(occupied);
         remove_temp_db(&db);
+    }
+
+    #[test]
+    fn a_failed_server_start_never_opens_the_dashboard() {
+        let dashboard = build_dashboard_url("127.0.0.1", 5600, Some("secret"));
+        assert_eq!(
+            super::main_window_url(&ListenWait::Failed, dashboard.clone()).as_str(),
+            "about:blank"
+        );
+        for wait in [ListenWait::Listening, ListenWait::TimedOut] {
+            assert_eq!(super::main_window_url(&wait, dashboard.clone()), dashboard);
+        }
     }
 
     /// The other half of the same signal: a server that does bind reports it, so
@@ -3100,16 +3253,60 @@ mod tests {
     #[test]
     fn build_dashboard_url_omits_token_when_auth_disabled() {
         assert_eq!(
-            build_dashboard_url(5600, None).as_str(),
-            "http://localhost:5600/"
+            build_dashboard_url("127.0.0.1", 5600, None).as_str(),
+            "http://127.0.0.1:5600/"
         );
+    }
+
+    #[test]
+    fn build_dashboard_url_names_an_address_the_server_owns() {
+        for (address, host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("192.168.1.10", "192.168.1.10"),
+            ("::1", "[::1]"),
+            ("2001:db8::5", "[2001:db8::5]"),
+        ] {
+            let url = build_dashboard_url(address, 5600, Some("secret"));
+            assert_eq!(url.host_str(), Some(host), "{address}");
+        }
+    }
+
+    /// The dashboard's own origin must be able to open external links and set its zoom.
+    #[test]
+    fn remote_capability_covers_the_dashboard_origin() {
+        let capability = include_str!("../capabilities/remote-external-links.json");
+        assert!(capability.contains("\"http://127.0.0.1:*/*\""));
+        assert!(!capability.contains("//localhost"));
+
+        let own_address =
+            |address| super::dashboard_capability(&build_dashboard_url(address, 5600, None));
+        assert_eq!(own_address("127.0.0.1"), None);
+        assert_eq!(own_address("0.0.0.0"), None);
+        let own: serde_json::Value =
+            serde_json::from_str(&own_address("192.168.1.10").unwrap()).unwrap();
+        assert_eq!(
+            own["remote"]["urls"],
+            serde_json::json!(["http://192.168.1.10:5600/*"])
+        );
+        for address in ["192.168.1.10", "2001:db8::5", "::1", "::"] {
+            let own: serde_json::Value =
+                serde_json::from_str(&own_address(address).unwrap()).unwrap();
+            let pattern: tauri::utils::acl::RemoteUrlPattern =
+                own["remote"]["urls"][0].as_str().unwrap().parse().unwrap();
+            assert!(pattern.test(&build_dashboard_url(address, 5600, Some("secret"))));
+            assert!(!pattern.test(&build_dashboard_url("192.168.1.11", 5600, None)));
+            assert!(!pattern.test(&build_dashboard_url("2001:db8::6", 5600, None)));
+        }
+        let bundled: serde_json::Value = serde_json::from_str(capability).unwrap();
+        assert_eq!(own["permissions"], bundled["permissions"]);
     }
 
     #[test]
     fn build_dashboard_url_ignores_empty_api_keys() {
         assert_eq!(
-            build_dashboard_url(5600, Some("")).as_str(),
-            "http://localhost:5600/"
+            build_dashboard_url("127.0.0.1", 5600, Some("")).as_str(),
+            "http://127.0.0.1:5600/"
         );
     }
 
@@ -3157,8 +3354,8 @@ mod tests {
     #[test]
     fn build_dashboard_url_appends_encoded_token() {
         assert_eq!(
-            build_dashboard_url(5600, Some("secret+ /?=&")).as_str(),
-            "http://localhost:5600/?token=secret%2B+%2F%3F%3D%26"
+            build_dashboard_url("127.0.0.1", 5600, Some("secret+ /?=&")).as_str(),
+            "http://127.0.0.1:5600/?token=secret%2B+%2F%3F%3D%26"
         );
     }
 
