@@ -2,9 +2,13 @@
 //! aw-server. With years of data that takes minutes, and neither the server nor
 //! the dashboard can start before it is done. (ActivityWatch/aw-tauri#387)
 
-use crate::{dialog_text, prepare_aw_server, profile, CliArgs, PreparedServer, UserConfig};
+use crate::server_error::StartupError;
+use crate::{
+    prepare_aw_server, profile, show_server_error, CliArgs, PreparedServer, UserConfig,
+    COULD_NOT_START,
+};
 use aw_datastore::{LegacyImportProgress, LegacyImportProgressCallback};
-use log::{error, info, warn};
+use log::{info, warn};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -12,7 +16,7 @@ use std::thread;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::AppHandle;
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
 use tauri_plugin_notification::NotificationExt;
 
 const TRAY_ID: &str = "legacy-import";
@@ -21,7 +25,7 @@ const QUIT_ID: &str = "quit_import";
 
 enum Startup {
     Importing(LegacyImportProgress),
-    Prepared(Box<Result<PreparedServer, String>>),
+    Prepared(Box<Result<PreparedServer, StartupError>>),
 }
 
 fn percent(progress: &LegacyImportProgress) -> u64 {
@@ -75,7 +79,7 @@ pub(crate) fn prepare_then_start(
     app: &AppHandle,
     user_config: &'static UserConfig,
     cli_args: &'static CliArgs,
-    start: impl FnOnce(&AppHandle, PreparedServer) + Send + 'static,
+    start: impl FnOnce(&AppHandle, PreparedServer) -> tauri::Result<()> + Send + 'static,
 ) {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -116,7 +120,7 @@ pub(crate) fn prepare_then_start(
                 // thread, and leave a tray icon that says "Importing" for good.
                 let finished = catch_unwind(AssertUnwindSafe(|| finish(&app, prepared, start)));
                 if finished.is_err() {
-                    fail(&app, "ActivityWatch could not start after the import. Your history is imported; please start it again.".to_string());
+                    show_server_error(&app, COULD_NOT_START, "ActivityWatch could not start after the import. Your history is imported; please start it again.".to_string().into());
                 }
             });
         }
@@ -125,29 +129,25 @@ pub(crate) fn prepare_then_start(
     }
 }
 
-fn panicked() -> String {
-    "ActivityWatch could not open its database. The log file has the details.".to_string()
+fn panicked() -> StartupError {
+    "ActivityWatch could not open its database. The log file has the details."
+        .to_string()
+        .into()
 }
 
 fn finish(
     app: &AppHandle,
-    prepared: Result<PreparedServer, String>,
-    start: impl FnOnce(&AppHandle, PreparedServer),
+    prepared: Result<PreparedServer, StartupError>,
+    start: impl FnOnce(&AppHandle, PreparedServer) -> tauri::Result<()>,
 ) {
     match prepared {
-        Ok(server) => start(app, server),
-        Err(message) => fail(app, message),
+        Ok(server) => {
+            if let Err(error) = start(app, server) {
+                show_server_error(app, COULD_NOT_START, error.to_string().into());
+            }
+        }
+        Err(failure) => show_server_error(app, COULD_NOT_START, failure),
     }
-}
-
-/// Show the error and exit once it's dismissed.
-fn fail(app: &AppHandle, message: String) {
-    error!("{message}");
-    app.dialog()
-        .message(dialog_text(message))
-        .kind(MessageDialogKind::Error)
-        .title("Error")
-        .show(|_| std::process::exit(1));
 }
 
 fn show_tray(

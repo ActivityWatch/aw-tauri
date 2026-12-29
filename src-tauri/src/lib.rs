@@ -2109,9 +2109,9 @@ pub fn run() {
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
                 let listen_wait = wait_for_listening(&bound_rx, LISTEN_TIMEOUT);
                 match listen_wait {
-                    ListenWait::Listening => autostart::sync_from_config(app.handle()),
+                    ListenWait::Listening => autostart::sync_from_config(app),
                     ListenWait::Failed => {}
-                    ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
+                    ListenWait::TimedOut => autostart::refresh_if_registered(app),
                 }
                 // Create main window programmatically to attach initialization script.
                 // The script intercepts clicks on external links and opens them in the system
@@ -2367,6 +2367,7 @@ pub fn run() {
                 handle_first_run();
                 listen_for_lockfile();
                 let _ = started_tx.try_send(());
+                Ok(())
             };
             import_progress::prepare_then_start(app.handle(), user_config, cli_args, start);
 
@@ -2705,7 +2706,7 @@ mod tests {
             profile: format!("port-conflict-test-{}", std::process::id()),
             ..crate::CliArgs::default()
         };
-        let error = match crate::prepare_aw_server(&UserConfig::default(), &args) {
+        let error = match crate::prepare_aw_server(&UserConfig::default(), &args, |_| {}) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("occupied port was accepted"),
         };
