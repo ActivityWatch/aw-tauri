@@ -381,17 +381,23 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
 /// What the browser is sent to. With an API key set, `?token=<key>` would sit in the
 /// browser's argv (readable by other processes) and its history for good, so ask the
 /// server for a single-use code and open `#code=<code>` instead. The server can be an
-/// older one without the endpoint, or briefly busy: then fall back to the token URL
-/// rather than leave "Open dashboard" dead.
+/// older one without the endpoint: retain the token URL only in that case. Other
+/// failures open the dashboard without a key, so its normal key prompt can recover.
 fn dashboard_target(dashboard_url: &tauri::Url, api_key: Option<&str>) -> tauri::Url {
     let Some(api_key) = api_key else {
         return dashboard_url.clone();
     };
     match mint_one_time_code(dashboard_url, api_key) {
-        Some(code) => code_dashboard_url(dashboard_url, &code),
-        None => {
-            warn!("Could not get a one-time code from the server; opening the dashboard with the API key in the address");
+        Ok(code) => code_dashboard_url(dashboard_url, &code),
+        Err(CodeError::Unsupported) => {
+            warn!("Server has no one-time code endpoint; opening the dashboard with the API key in the address");
             dashboard_url.clone()
+        }
+        Err(CodeError::Failed) => {
+            warn!("Could not get a one-time code; opening the dashboard with its API key prompt");
+            let mut url = dashboard_url.clone();
+            url.set_query(None);
+            url
         }
     }
 }
@@ -403,7 +409,12 @@ fn code_dashboard_url(dashboard_url: &tauri::Url, code: &str) -> tauri::Url {
     url
 }
 
-fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Option<String> {
+enum CodeError {
+    Unsupported,
+    Failed,
+}
+
+fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<String, CodeError> {
     // Keep the address chosen by build_dashboard_url: it names our listener,
     // including IPv6 and non-default bind addresses. Never use proxies or redirects.
     let mut endpoint = dashboard_url.clone();
@@ -415,12 +426,19 @@ fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Option<Strin
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(2))
         .build()
-        .ok()?;
-    let response = client.post(endpoint).bearer_auth(api_key).send().ok()?;
-    if !response.status().is_success() {
-        return None;
+        .map_err(|_| CodeError::Failed)?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .send()
+        .map_err(|_| CodeError::Failed)?;
+    if matches!(response.status().as_u16(), 404 | 405) {
+        return Err(CodeError::Unsupported);
     }
-    parse_minted_code(&response.text().ok()?)
+    if !response.status().is_success() {
+        return Err(CodeError::Failed);
+    }
+    parse_minted_code(&response.text().map_err(|_| CodeError::Failed)?).ok_or(CodeError::Failed)
 }
 
 /// The code is opaque, but it goes into a URL fragment unescaped: accept only a plain
@@ -567,19 +585,30 @@ mod one_time_code_tests {
 
     #[test]
     fn a_server_without_the_endpoint_falls_back_to_the_token_url() {
-        let (port, _) =
-            serve_once("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-        let fallback = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
-        assert_eq!(dashboard_target(&fallback, Some("s3cret")), fallback);
+        for response in [
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (port, _) = serve_once(response);
+            let fallback = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+            assert_eq!(dashboard_target(&fallback, Some("s3cret")), fallback);
+        }
     }
 
     #[test]
     fn every_open_mints_a_fresh_code_at_the_configured_address() {
-        let (port, requests) = serve("127.0.0.2:0", vec![
+        // Linux routes 127/8 to loopback; macOS requires an alias for 127.0.0.2.
+        // Exercise the non-default address where it is available without setup.
+        let address = if cfg!(target_os = "linux") {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let (port, requests) = serve(&format!("{address}:0"), vec![
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"first1\"}",
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"second\"}",
         ]);
-        let dashboard = crate::build_dashboard_url("127.0.0.2", port, Some("s3cret"));
+        let dashboard = crate::build_dashboard_url(address, port, Some("s3cret"));
         for code in ["first1", "second"] {
             let target = dashboard_target(&dashboard, Some("s3cret"));
             assert_eq!(target.origin(), dashboard.origin());
@@ -590,22 +619,27 @@ mod one_time_code_tests {
                 .unwrap();
             assert!(request.starts_with("POST /api/0/auth/code HTTP/1.1\r\n"));
             assert!(
-                request.contains(&format!("host: 127.0.0.2:{port}\r\n")),
+                request.contains(&format!("host: {address}:{port}\r\n")),
                 "{request}"
             );
         }
     }
 
     #[test]
-    fn refused_redirected_or_invalid_code_responses_keep_the_original_url() {
+    fn refused_redirected_or_invalid_code_responses_open_without_the_key() {
         for response in [
             "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
         ] {
             let (port, _) = serve_once(response);
             let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
-            assert_eq!(dashboard_target(&dashboard, Some("s3cret")), dashboard);
+            assert_eq!(
+                dashboard_target(&dashboard, Some("s3cret")),
+                crate::build_dashboard_url("127.0.0.1", port, None)
+            );
         }
     }
 
