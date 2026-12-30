@@ -25,6 +25,7 @@ mod autostart_entry;
 mod config_edit;
 mod dirs;
 mod downloads;
+mod host_env;
 mod logging;
 mod manager;
 mod mini;
@@ -1689,9 +1690,9 @@ fn greet(name: &str) -> String {
 }
 
 #[tauri::command]
-fn open_external(url: String, app: tauri::AppHandle) {
+fn open_external(url: String) {
     open_external_with(&url, |url| {
-        if let Err(e) = app.opener().open_url(url, None::<&str>) {
+        if let Err(e) = host_env::open_detached(url) {
             warn!("Failed to open URL in browser: {}", e);
         }
     });
@@ -2298,7 +2299,7 @@ pub fn run() {
                             Err(e) => eprintln!("Failed to get log folder: {e}"),
                         }
                     } else if event.id().0 == manager::SUPPORT_ID {
-                        if let Err(e) = app.opener().open_url(manager::SUPPORT_URL, None::<&str>) {
+                        if let Err(e) = host_env::open_detached(manager::SUPPORT_URL) {
                             warn!("Failed to open support page: {}", e);
                         }
                     } else if event.id().0 == autostart::MENU_ID {

@@ -1190,7 +1190,7 @@ fn start_generic_module_thread(
         };
 
         // Start the child process
-        let mut command = Command::new(&path);
+        let mut command = crate::host_env::command(&path);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
@@ -1323,7 +1323,7 @@ fn start_notify_module_thread(
         };
 
         // Start the child process with --output-only flag
-        let mut command = Command::new(&path);
+        let mut command = crate::host_env::command(&path);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         kill_on_parent_death(&mut command);
 
