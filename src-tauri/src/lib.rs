@@ -2108,7 +2108,11 @@ pub fn run() {
                 .on_download(move |webview, event| {
                     match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
-                            let resolved = webview.app_handle().path().download_dir()
+                            // Without ~/.config/user-dirs.dirs (Linux without xdg-user-dirs)
+                            // no download folder is known: save to ~/Downloads.
+                            let paths = webview.app_handle().path();
+                            let resolved = paths.download_dir()
+                                .or_else(|_| paths.home_dir().map(|home| home.join("Downloads")))
                                 .map_err(|error| error.to_string())
                                 .and_then(|dir| download_destinations.lock()
                                     .map_err(|_| "Download destination tracking unavailable".to_string())?
