@@ -44,7 +44,11 @@ impl AppDir {
     }
 
     fn contains(&self, path: &Path) -> bool {
-        path.starts_with(&self.path) || path.starts_with(&self.resolved) || in_a_copy(path)
+        self.holds(path) || in_a_copy(path)
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        path.starts_with(&self.path) || path.starts_with(&self.resolved)
     }
 }
 
@@ -52,7 +56,7 @@ impl AppDir {
 /// version starts with variables that still name the old version's copy.
 fn in_a_copy(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
-    return crate::appimage_copy::copies_dir().is_some_and(|dir| path.starts_with(dir));
+    return crate::appimage_copy::copies_dir().is_some_and(|dir| AppDir::new(dir).holds(path));
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
@@ -238,8 +242,15 @@ mod tests {
     #[test]
     fn entries_of_an_older_versions_copy_are_removed() {
         let copies = crate::appimage_copy::copies_dir().unwrap();
-        let old = copies.join("1-2/squashfs-root/usr/lib");
-        let value = format!("/tmp/.mount_actiAB/usr/lib:{}:/opt/lib", old.display());
+        // The cache directory can be behind a link.
+        let resolved = copies.canonicalize().unwrap_or_else(|_| copies.clone());
+        let [old, old_resolved] =
+            [copies, resolved].map(|dir| dir.join("1-2/squashfs-root/usr/lib"));
+        let value = format!(
+            "/tmp/.mount_actiAB/usr/lib:{}:{}:/opt/lib",
+            old.display(),
+            old_resolved.display()
+        );
         let env = cleaned(&[("LD_LIBRARY_PATH", &value)]);
         assert_eq!(env["LD_LIBRARY_PATH"], "/opt/lib");
     }
