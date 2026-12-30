@@ -1,11 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "remote-external-links",
-  "description": "Allow the embedded dashboard to open external links and adjust its zoom",
+  "description": "Allow the embedded dashboard to open external links, adjust its zoom and show its messages",
   "remote": {
     "urls": ["http://127.0.0.1:*/*"]
   },
   "local": false,
   "windows": ["main"],
-  "permissions": ["allow-open-external", "core:webview:allow-set-webview-zoom"]
+  "permissions": [
+    "allow-open-external",
+    "core:webview:allow-set-webview-zoom",
+    "dialog:allow-message"
+  ]
 }

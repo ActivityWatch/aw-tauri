@@ -3307,6 +3307,12 @@ mod tests {
         }
         let bundled: serde_json::Value = serde_json::from_str(capability).unwrap();
         assert_eq!(own["permissions"], bundled["permissions"]);
+        // The plugin replaces `window.alert` with `plugin:dialog|message`; without this
+        // the page's own error messages are refused and never shown.
+        assert!(bundled["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("dialog:allow-message")));
     }
 
     #[test]
