@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,6 +39,9 @@ pub fn copies_dir() -> Option<PathBuf> {
 /// programs): the mount works too, apart from suspend.
 pub fn continue_from_copy() {
     let Some((image, mount)) = mounted_image() else {
+        if let Some(copies) = copies_dir() {
+            keep_lock_to_ourselves(&copies);
+        }
         return;
     };
     let result = copies_dir()
@@ -112,15 +115,43 @@ fn copy_of(image: &Path, copies: &Path) -> io::Result<Copy> {
     })
 }
 
-/// Locks `copy` for this process, the program it turns into and everything that starts.
+/// Locks `copy` for this process and the program it turns into.
 fn mark_in_use(copy: &Path) -> io::Result<File> {
     let dir = File::open(copy)?;
     dir.lock_shared()?;
-    // SAFETY: changes a flag of a descriptor we own, so that `exec` keeps it open.
-    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+    // So that `exec` keeps it open.
+    set_descriptor_flags(dir.as_raw_fd(), 0)?;
+    Ok(dir)
+}
+
+/// Stops passing the lock on `mark_in_use` left us to the programs we start. A browser
+/// opened from the dashboard would have it until the browser is closed.
+fn keep_lock_to_ourselves(copies: &Path) {
+    let Ok(copies) = copies.canonicalize() else {
+        return;
+    };
+    for entry in fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let descriptor = name.to_str().and_then(|name| name.parse().ok());
+        let target = fs::read_link(entry.path());
+        if let (Some(descriptor), Ok(target)) = (descriptor, target) {
+            if target.parent() == Some(&copies) {
+                let _ = set_descriptor_flags(descriptor, libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+fn set_descriptor_flags(descriptor: RawFd, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: only changes whether `exec` closes the descriptor.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(dir)
+    Ok(())
 }
 
 /// Removes `copy` unless a program runs from it. Returns whether it is gone.
@@ -308,6 +339,22 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
         eventually(|| copy_of(&image, &scratch.copies()).is_ok() && !old_root.exists());
         assert!(second.root.exists());
         assert_eq!(scratch.unpacked(), 2);
+    }
+
+    #[test]
+    fn programs_started_from_the_copy_do_not_keep_it() {
+        let scratch = Scratch::new("browser");
+        let copy = copy_of(&scratch.image(IMAGE), &scratch.copies()).unwrap();
+        keep_lock_to_ourselves(&scratch.copies());
+        let mut browser = Command::new("sleep").arg("60").spawn().unwrap();
+        let dir = copy.root.parent().unwrap().to_path_buf();
+        let kept = !remove_if_unused(&dir);
+        drop(copy);
+        let removed = std::panic::catch_unwind(|| eventually(|| remove_if_unused(&dir)));
+        browser.kill().unwrap();
+        browser.wait().unwrap();
+        assert!(kept, "removed the copy we run from");
+        assert!(removed.is_ok(), "the browser kept the copy");
     }
 
     #[test]
