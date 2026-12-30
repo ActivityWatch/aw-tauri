@@ -412,7 +412,7 @@ const MINT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Ask for a code, waiting out a port that is not open yet.
 ///
-/// Only a refused connection is retried. A server that answered badly is not
+/// Only a connection that was never made is retried. A server that answered badly is not
 /// asked again: that would just multiply a real failure.
 fn mint_code_with_retry(
     dashboard_url: &tauri::Url,
@@ -446,19 +446,6 @@ enum CodeError {
     Failed,
 }
 
-/// Whether the request was refused before it could be sent, which is what a port
-/// that is not bound yet looks like.
-fn connection_refused(error: &reqwest::Error) -> bool {
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
-            return io_error.kind() == std::io::ErrorKind::ConnectionRefused;
-        }
-        source = cause.source();
-    }
-    false
-}
-
 fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<String, CodeError> {
     // Keep the address chosen by build_dashboard_url: it names our listener,
     // including IPv6 and non-default bind addresses. Never use proxies or redirects.
@@ -469,7 +456,10 @@ fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<Strin
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(2))
+        // Windows takes about 2s to report a refused loopback connection. A listener
+        // on this machine accepts at once, so don't wait for that.
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_secs(2))
         .build()
         .map_err(|_| CodeError::Failed)?;
     let response = client
@@ -477,7 +467,7 @@ fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<Strin
         .bearer_auth(api_key)
         .send()
         .map_err(|e| {
-            if connection_refused(&e) {
+            if e.is_connect() {
                 CodeError::NotListening
             } else {
                 CodeError::Failed
@@ -532,11 +522,11 @@ fn show_notification(title: &str, message: &str) {
 #[cfg(test)]
 mod one_time_code_tests {
     use super::{
-        code_dashboard_url, connection_refused, dashboard_target, mint_code_with_retry,
+        code_dashboard_url, dashboard_target, mint_code_with_retry, mint_one_time_code,
         parse_minted_code, CodeError, MINT_ATTEMPTS,
     };
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
 
     /// One-shot loopback server: answers a single request with `response`, and sends
@@ -682,34 +672,27 @@ mod one_time_code_tests {
         assert_eq!(calls.get(), MINT_ATTEMPTS);
     }
 
-    #[test]
-    fn a_refused_connection_is_recognized() {
+    /// A port nothing listens on. It is the local port of an open client connection,
+    /// so while the returned sockets live no parallel test can be given it.
+    fn closed_port() -> (u16, (TcpListener, TcpStream)) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        // Windows can take longer than the mint's 2s deadline to report a refusal.
-        // Give the OS time to report it when testing the error-chain classifier;
-        // a request timeout correctly takes the clean-dashboard fallback instead.
-        let error = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap()
-            .post(format!("http://127.0.0.1:{port}/api/0/auth/code"))
-            .bearer_auth("s3cret")
-            .send()
-            .unwrap_err();
-        assert!(connection_refused(&error), "{error:?}");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client.local_addr().unwrap().port(), (listener, client))
+    }
+
+    #[test]
+    fn a_closed_port_reads_as_not_listening() {
+        // Must hold with the production deadlines, or the retry never runs.
+        let (port, _held) = closed_port();
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        let result = mint_one_time_code(&dashboard, "s3cret");
+        assert!(matches!(result, Err(CodeError::NotListening)), "{result:?}");
     }
 
     #[test]
     fn a_closed_port_opens_without_the_key() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let (port, _held) = closed_port();
         let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
-        // Exercise the real 2s mint deadline and retry policy. Whether the OS
-        // reports a refusal or the deadline expires first, neither leaks the key.
         assert_eq!(
             dashboard_target(&dashboard, Some("s3cret")),
             crate::build_dashboard_url("127.0.0.1", port, None)
