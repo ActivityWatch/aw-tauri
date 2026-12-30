@@ -3384,7 +3384,7 @@ mod tests {
             .expect("rfd is in Cargo.lock")
             .trim_matches('"');
         assert!(
-            version.starts_with("0.17."),
+            version == "0.17.2",
             "rfd is now {version}: if it no longer treats the text as a printf format string \
              on GTK, remove the `%` doubling from `dialog_text`"
         );
