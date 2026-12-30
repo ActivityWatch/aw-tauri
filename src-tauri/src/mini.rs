@@ -532,7 +532,7 @@ fn show_notification(title: &str, message: &str) {
 #[cfg(test)]
 mod one_time_code_tests {
     use super::{
-        code_dashboard_url, dashboard_target, mint_code_with_retry, mint_one_time_code,
+        code_dashboard_url, connection_refused, dashboard_target, mint_code_with_retry,
         parse_minted_code, CodeError, MINT_ATTEMPTS,
     };
     use std::io::{Read, Write};
@@ -683,15 +683,37 @@ mod one_time_code_tests {
     }
 
     #[test]
-    fn a_closed_port_reads_as_not_listening() {
+    fn a_refused_connection_is_recognized() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let url = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
-        assert!(matches!(
-            mint_one_time_code(&url, "s3cret"),
-            Err(CodeError::NotListening)
-        ));
+        // Windows can take longer than the mint's 2s deadline to report a refusal.
+        // Give the OS time to report it when testing the error-chain classifier;
+        // a request timeout correctly takes the clean-dashboard fallback instead.
+        let error = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .post(format!("http://127.0.0.1:{port}/api/0/auth/code"))
+            .bearer_auth("s3cret")
+            .send()
+            .unwrap_err();
+        assert!(connection_refused(&error), "{error:?}");
+    }
+
+    #[test]
+    fn a_closed_port_opens_without_the_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        // Exercise the real 2s mint deadline and retry policy. Whether the OS
+        // reports a refusal or the deadline expires first, neither leaks the key.
+        assert_eq!(
+            dashboard_target(&dashboard, Some("s3cret")),
+            crate::build_dashboard_url("127.0.0.1", port, None)
+        );
     }
 
     #[test]
