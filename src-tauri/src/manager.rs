@@ -428,8 +428,7 @@ impl ManagerState {
             warn!("Ignoring tray click for unknown module {name}");
             return None;
         }
-        // A given-up module is still switched on (see `modules_snapshot`), so a click ends the tries
-        if self.is_module_running(name) || self.modules[name].given_up {
+        if self.is_switched_on(name) {
             self.stop_module(name);
             Some(false)
         } else {
@@ -442,6 +441,13 @@ impl ManagerState {
             Some(true)
         }
     }
+
+    /// Whether a click in the tray switches the module off. A given-up one is still switched
+    /// on (see `modules_snapshot`), so a click ends the tries.
+    fn is_switched_on(&self, name: &str) -> bool {
+        self.is_module_running(name) || self.modules.get(name).is_some_and(|m| m.given_up)
+    }
+
     fn is_module_running(&self, name: &str) -> bool {
         self.modules
             .get(name)
@@ -984,7 +990,7 @@ pub(crate) fn handle_module_menu_click(
             warn!("Ignoring tray click for unknown module {name}");
             return;
         }
-        let enable = !s.is_module_running(name);
+        let enable = !s.is_switched_on(name);
         if crate::write_notify_enabled(datastore, enable) {
             s.set_notify_enabled(enable);
         } else {
@@ -2202,6 +2208,25 @@ mod tests {
         let module = state.modules.get_mut("aw-watcher").unwrap();
         module.started_at = Instant::now().checked_sub(STABLE_UPTIME);
         assert!(state.given_up_uptime("aw-watcher", third) >= Some(STABLE_UPTIME));
+    }
+
+    #[test]
+    fn click_on_given_up_notify_switches_it_off() {
+        let mut state = state_with_module(NOTIFY_MODULE, MAX_AUTO_RESTARTS, Some(Instant::now()));
+        state.notify_enabled = true;
+        state.plan_for_exit(NOTIFY_MODULE, 1234);
+        let module = state.modules.get_mut(NOTIFY_MODULE).unwrap();
+        assert!(module.stop_after_restart_limit(1));
+        let state = Mutex::new(state);
+        let datastore = aw_datastore::Datastore::new_in_memory(false);
+
+        handle_module_menu_click(&state, &datastore, NOTIFY_MODULE);
+
+        let mut state = state.into_inner().unwrap();
+        assert!(!state.is_notify_enabled());
+        assert_eq!(state.retry_given_up(NOTIFY_MODULE, 1), None);
+        let saved = datastore.get_key_value("settings.aw-notify").unwrap();
+        assert!(saved.contains(r#""enabled":false"#), "{saved}");
     }
 
     #[test]
