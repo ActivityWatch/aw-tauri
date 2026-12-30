@@ -1718,13 +1718,17 @@ fn message_text(text: &str) -> String {
     dialog_text(text)
 }
 
-/// Whether the main window may load `url`: the dashboard's own address and port, and
-/// `blob:`/`about:` documents. Not `localhost`: it can be another program (see
+/// Whether the main window may load `url`: the dashboard's own address and port, its
+/// `blob:` documents, and `about:`. Not `localhost`: it can be another program (see
 /// `build_dashboard_url`). The window has no address bar, so another site in it would
 /// look like ActivityWatch.
 fn stays_in_main_window(url: &Url, dashboard: &Url) -> bool {
     match url.scheme() {
-        "blob" | "about" => true,
+        "about" => true,
+        // `blob:` carries the address of the page that made it.
+        "blob" => {
+            Url::parse(url.path()).is_ok_and(|origin| stays_in_main_window(&origin, dashboard))
+        }
         "http" => {
             url.host() == dashboard.host()
                 && url.port_or_known_default() == dashboard.port_or_known_default()
@@ -2696,6 +2700,8 @@ mod tests {
                 ),
                 (format!("http://{host}:5600/#/buckets"), true),
                 (format!("blob:http://{host}:5600/7f2c"), true),
+                ("blob:https://evil.example/7f2c".to_string(), false),
+                ("blob:null/7f2c".to_string(), false),
                 ("about:srcdoc".to_string(), true),
                 ("https://activitywatch.net/".to_string(), false),
                 (format!("http://{host}:9999/"), false),
