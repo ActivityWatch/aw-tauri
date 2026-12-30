@@ -381,19 +381,15 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
 
 /// What the browser is sent to. With an API key set, `?token=<key>` would sit in the
 /// browser's argv (readable by other processes) and its history for good, so ask the
-/// server for a single-use code and open `#code=<code>` instead. The server can be an
-/// older one without the endpoint: retain the token URL only in that case. Other
-/// failures open the dashboard without a key, so its normal key prompt can recover.
+/// server for a single-use code and open `#code=<code>` instead. Any failure opens the
+/// dashboard without a key, so its normal key prompt can recover. Our own server always
+/// has the endpoint, so there is no reason to fall back to the key in the address.
 fn dashboard_target(dashboard_url: &tauri::Url, api_key: Option<&str>) -> tauri::Url {
     let Some(api_key) = api_key else {
         return dashboard_url.clone();
     };
     match mint_code_with_retry(dashboard_url, api_key, mint_one_time_code, MINT_RETRY_DELAY) {
         Ok(code) => code_dashboard_url(dashboard_url, &code),
-        Err(CodeError::Unsupported) => {
-            warn!("Server has no one-time code endpoint; opening the dashboard with the API key in the address");
-            dashboard_url.clone()
-        }
         Err(_) => {
             warn!("Could not get a one-time code; opening the dashboard with its API key prompt");
             let mut url = dashboard_url.clone();
@@ -412,8 +408,8 @@ const MINT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Ask for a code, waiting out a port that is not open yet.
 ///
-/// Only a connection that was never made is retried. A server that answered badly is not
-/// asked again: that would just multiply a real failure.
+/// Only a connection that was never made is retried. A server that answered badly is
+/// not asked again: that would just multiply a real failure.
 fn mint_code_with_retry(
     dashboard_url: &tauri::Url,
     api_key: &str,
@@ -440,7 +436,6 @@ fn code_dashboard_url(dashboard_url: &tauri::Url, code: &str) -> tauri::Url {
 
 #[derive(Debug)]
 enum CodeError {
-    Unsupported,
     /// Nothing accepted the connection: the listener is not bound (yet).
     NotListening,
     Failed,
@@ -473,9 +468,6 @@ fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<Strin
                 CodeError::Failed
             }
         })?;
-    if matches!(response.status().as_u16(), 404 | 405) {
-        return Err(CodeError::Unsupported);
-    }
     if !response.status().is_success() {
         return Err(CodeError::Failed);
     }
@@ -639,7 +631,6 @@ mod one_time_code_tests {
 
     #[test]
     fn a_mint_that_was_answered_is_not_retried() {
-        // An old server without the endpoint must not be asked five times.
         let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
         let calls = std::cell::Cell::new(0);
         let result = mint_code_with_retry(
@@ -647,11 +638,11 @@ mod one_time_code_tests {
             "s3cret",
             |_, _| {
                 calls.set(calls.get() + 1);
-                Err(CodeError::Unsupported)
+                Err(CodeError::Failed)
             },
             Duration::ZERO,
         );
-        assert!(matches!(result, Err(CodeError::Unsupported)));
+        assert!(matches!(result, Err(CodeError::Failed)));
         assert_eq!(calls.get(), 1);
     }
 
@@ -736,18 +727,6 @@ mod one_time_code_tests {
     }
 
     #[test]
-    fn a_server_without_the_endpoint_falls_back_to_the_token_url() {
-        for response in [
-            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        ] {
-            let (port, _) = serve_once(response);
-            let fallback = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
-            assert_eq!(dashboard_target(&fallback, Some("s3cret")), fallback);
-        }
-    }
-
-    #[test]
     fn every_open_mints_a_fresh_code_at_the_configured_address() {
         // Linux routes 127/8 to loopback; macOS requires an alias for 127.0.0.2.
         // Exercise the non-default address where it is available without setup.
@@ -782,6 +761,7 @@ mod one_time_code_tests {
         for response in [
             "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
