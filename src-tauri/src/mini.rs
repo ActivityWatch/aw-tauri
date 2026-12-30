@@ -9,6 +9,7 @@ use std::{
     path::Path,
     sync::{mpsc, Arc},
     thread,
+    time::Duration,
 };
 use tao::{
     event::{Event, StartCause},
@@ -387,17 +388,45 @@ fn dashboard_target(dashboard_url: &tauri::Url, api_key: Option<&str>) -> tauri:
     let Some(api_key) = api_key else {
         return dashboard_url.clone();
     };
-    match mint_one_time_code(dashboard_url, api_key) {
+    match mint_code_with_retry(dashboard_url, api_key, mint_one_time_code, MINT_RETRY_DELAY) {
         Ok(code) => code_dashboard_url(dashboard_url, &code),
         Err(CodeError::Unsupported) => {
             warn!("Server has no one-time code endpoint; opening the dashboard with the API key in the address");
             dashboard_url.clone()
         }
-        Err(CodeError::Failed) => {
+        Err(_) => {
             warn!("Could not get a one-time code; opening the dashboard with its API key prompt");
             let mut url = dashboard_url.clone();
             url.set_query(None);
             url
+        }
+    }
+}
+
+/// A click can arrive before our server has bound its port: `wait_for_listening`
+/// gives up after 30s, while Rocket may still be importing data then. The app
+/// already holds the key, so wait a moment for the listener instead of sending
+/// the user to the key prompt.
+const MINT_ATTEMPTS: u32 = 5;
+const MINT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Ask for a code, waiting out a port that is not open yet.
+///
+/// Only a refused connection is retried. A server that answered badly is not
+/// asked again: that would just multiply a real failure.
+fn mint_code_with_retry(
+    dashboard_url: &tauri::Url,
+    api_key: &str,
+    mint: impl Fn(&tauri::Url, &str) -> Result<String, CodeError>,
+    delay: Duration,
+) -> Result<String, CodeError> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match mint(dashboard_url, api_key) {
+            Ok(code) => return Ok(code),
+            Err(CodeError::NotListening) if attempts < MINT_ATTEMPTS => thread::sleep(delay),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -409,9 +438,25 @@ fn code_dashboard_url(dashboard_url: &tauri::Url, code: &str) -> tauri::Url {
     url
 }
 
+#[derive(Debug)]
 enum CodeError {
     Unsupported,
+    /// Nothing accepted the connection: the listener is not bound (yet).
+    NotListening,
     Failed,
+}
+
+/// Whether the request was refused before it could be sent, which is what a port
+/// that is not bound yet looks like.
+fn connection_refused(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            return io_error.kind() == std::io::ErrorKind::ConnectionRefused;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<String, CodeError> {
@@ -431,7 +476,13 @@ fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<Strin
         .post(endpoint)
         .bearer_auth(api_key)
         .send()
-        .map_err(|_| CodeError::Failed)?;
+        .map_err(|e| {
+            if connection_refused(&e) {
+                CodeError::NotListening
+            } else {
+                CodeError::Failed
+            }
+        })?;
     if matches!(response.status().as_u16(), 404 | 405) {
         return Err(CodeError::Unsupported);
     }
@@ -480,9 +531,13 @@ fn show_notification(title: &str, message: &str) {
 
 #[cfg(test)]
 mod one_time_code_tests {
-    use super::{code_dashboard_url, dashboard_target, parse_minted_code};
+    use super::{
+        code_dashboard_url, dashboard_target, mint_code_with_retry, mint_one_time_code,
+        parse_minted_code, CodeError, MINT_ATTEMPTS,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::time::Duration;
 
     /// One-shot loopback server: answers a single request with `response`, and sends
     /// the raw request text back through the channel.
@@ -530,21 +585,113 @@ mod one_time_code_tests {
     }
 
     #[test]
-    fn the_code_keeps_the_configured_dashboard_host() {
-        for address in [
-            "127.0.0.1",
-            "127.0.0.2",
-            "0.0.0.0",
-            "::1",
-            "::",
-            "192.168.1.10",
+    fn the_code_opens_the_host_the_dashboard_url_names() {
+        // The browser must be sent to a host it can reach, so a wildcard bind
+        // address becomes loopback. Spell out the hosts rather than comparing two
+        // URLs built from the same input: comparing origins would hold even if host
+        // selection itself regressed.
+        for (address, expected) in [
+            ("127.0.0.1", "http://127.0.0.1:5666/#code=abc123"),
+            ("127.0.0.2", "http://127.0.0.2:5666/#code=abc123"),
+            ("0.0.0.0", "http://127.0.0.1:5666/#code=abc123"),
+            ("::1", "http://[::1]:5666/#code=abc123"),
+            ("::", "http://[::1]:5666/#code=abc123"),
+            ("192.168.1.10", "http://192.168.1.10:5666/#code=abc123"),
         ] {
             let dashboard = crate::build_dashboard_url(address, 5666, Some("s3cret"));
             let coded = code_dashboard_url(&dashboard, "abc123");
-            assert_eq!(coded.origin(), dashboard.origin(), "{address}");
+            assert_eq!(coded.as_str(), expected, "{address}");
             assert_eq!(coded.query(), None);
-            assert_eq!(coded.fragment(), Some("code=abc123"));
         }
+    }
+
+    #[test]
+    fn the_mint_request_goes_to_the_host_the_dashboard_opens() {
+        // A wildcard bind address is neither what the browser opens nor where the
+        // code is minted: both follow the host build_dashboard_url picked.
+        let (port, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"abc123\"}",
+        );
+        let dashboard = crate::build_dashboard_url("0.0.0.0", port, Some("s3cret"));
+        let coded = dashboard_target(&dashboard, Some("s3cret"));
+        assert_eq!(
+            coded.as_str(),
+            format!("http://127.0.0.1:{port}/#code=abc123")
+        );
+        let request = request.recv().unwrap();
+        assert!(
+            request.contains(&format!("host: 127.0.0.1:{port}\r\n")),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_mint_waits_for_a_listener_that_is_not_bound_yet() {
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let code = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err(CodeError::NotListening)
+                } else {
+                    Ok("abc123".to_string())
+                }
+            },
+            Duration::ZERO,
+        )
+        .expect("the third attempt succeeds");
+        assert_eq!(code, "abc123");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_mint_that_was_answered_is_not_retried() {
+        // An old server without the endpoint must not be asked five times.
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let result = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Err(CodeError::Unsupported)
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(CodeError::Unsupported)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_retry_budget_is_finite() {
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let result = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Err(CodeError::NotListening)
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(CodeError::NotListening)));
+        assert_eq!(calls.get(), MINT_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_closed_port_reads_as_not_listening() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        assert!(matches!(
+            mint_one_time_code(&url, "s3cret"),
+            Err(CodeError::NotListening)
+        ));
     }
 
     #[test]
