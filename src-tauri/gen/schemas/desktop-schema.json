@@ -597,6 +597,12 @@
           "markdownDescription": "Allows enabling or disabling start-at-login for ActivityWatch."
         },
         {
+          "description": "Allows the dashboard to show a plain message in a dialog, as window.alert does in a browser.",
+          "type": "string",
+          "const": "allow-show-message",
+          "markdownDescription": "Allows the dashboard to show a plain message in a dialog, as window.alert does in a browser."
+        },
+        {
           "description": "This permission set configures if your\napplication can enable or disable auto\nstarting the application on boot.\n\n#### Granted Permissions\n\nIt allows all to check, enable and\ndisable the automatic start on boot.\n\n\n#### This default permission set includes:\n\n- `allow-enable`\n- `allow-disable`\n- `allow-is-enabled`",
           "type": "string",
           "const": "autostart:default",
