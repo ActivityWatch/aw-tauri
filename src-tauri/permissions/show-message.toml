@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-show-message"
+description = "Allows the dashboard to show a plain message in a dialog, as window.alert does in a browser."
+commands.allow = ["show_message"]

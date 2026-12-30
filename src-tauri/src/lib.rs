@@ -1697,6 +1697,27 @@ fn open_external(url: String, app: tauri::AppHandle) {
     });
 }
 
+/// Longest text `show_message` displays, in characters.
+const MESSAGE_MAX_CHARS: usize = 4000;
+
+/// The page's `window.alert`. The dialog plugin's own replacement (`plugin:dialog|message`)
+/// is not granted to the page: rfd 0.17 hands its text to GTK as a printf format string,
+/// so a page-chosen `%n` crashes the app. This command goes through `dialog_text` like
+/// every other dialog.
+#[tauri::command]
+fn show_message(text: String, app: tauri::AppHandle) {
+    app.dialog()
+        .message(message_text(&text))
+        .title("ActivityWatch")
+        .show(|_| {});
+}
+
+/// The text of a page message: bounded in length, safe for the dialog.
+fn message_text(text: &str) -> String {
+    let text: String = text.chars().take(MESSAGE_MAX_CHARS).collect();
+    dialog_text(text)
+}
+
 /// The Rust opener API does not apply the plugin's scope. Validate before the
 /// handoff and pass exactly the parsed URL to the OS, including normalization.
 fn open_external_with(url: &str, opener: impl FnOnce(&str)) {
@@ -2164,6 +2185,11 @@ pub fn run() {
                             window.__TAURI_INTERNALS__.invoke('open_external', { url: el.href });
                         }
                     }, true);
+                    // The dialog plugin's alert needs a permission the page does not
+                    // have (see show_message). Messages go through our own command.
+                    window.alert = function(message) {
+                        window.__TAURI_INTERNALS__.invoke('show_message', { text: String(message) });
+                    };
                     "#
                     .replace("__AW_DASHBOARD_PORT__", &dashboard_port)
                     .replace("__AW_DASHBOARD_HOST__", &dashboard_host),
@@ -2405,6 +2431,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             open_external,
+            show_message,
             restart_app,
             close_update_progress,
             get_autostart_enabled,
@@ -2418,9 +2445,9 @@ pub fn run() {
 mod tests {
     use super::{
         already_running_message, apply_installer_marker_to_existing_config, build_dashboard_url,
-        default_linux_modules, export_saved_dialog_text, load_existing_config, open_external_with,
-        parse_config_bytes, rejected_launch_message, run_server, server_outcome,
-        update_prompt_body, wait_for_listening, with_installer_update_opt_out,
+        default_linux_modules, export_saved_dialog_text, load_existing_config, message_text,
+        open_external_with, parse_config_bytes, rejected_launch_message, run_server,
+        server_outcome, update_prompt_body, wait_for_listening, with_installer_update_opt_out,
         write_first_run_config, AWConfig, ListenWait, ServerState, UserConfig,
     };
     use std::net::TcpListener;
@@ -3307,6 +3334,60 @@ mod tests {
         }
         let bundled: serde_json::Value = serde_json::from_str(capability).unwrap();
         assert_eq!(own["permissions"], bundled["permissions"]);
+        // The plugin's `window.alert` calls `plugin:dialog|message`, which formats the
+        // text with GTK printf on Linux (rfd#343). The page must not hold any
+        // `dialog:` permission; its messages go through `show_message`.
+        let permissions = bundled["permissions"].as_array().unwrap();
+        assert!(permissions.contains(&serde_json::json!("allow-show-message")));
+        assert!(
+            !permissions
+                .iter()
+                .any(|p| p.as_str().unwrap().starts_with("dialog:")),
+            "{permissions:?}"
+        );
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    #[test]
+    fn page_message_escapes_printf_directives() {
+        let body = message_text("%s%s%s%s%s%s%s%s%n%n%n");
+        assert_eq!(body, "%%s%%s%%s%%s%%s%%s%%s%%s%%n%%n%%n");
+    }
+
+    #[test]
+    fn page_message_is_bounded_and_has_no_nul() {
+        let body = message_text(&format!("a\0{}", "b".repeat(100_000)));
+        assert!(!body.contains('\0'));
+        assert!(body.chars().count() <= super::MESSAGE_MAX_CHARS);
+        // Multi-byte text is cut on a character, not a byte.
+        let body = message_text(&"ä".repeat(100_000));
+        assert_eq!(body.chars().count(), super::MESSAGE_MAX_CHARS);
+    }
+
+    /// rfd 0.17 reads the text as a printf format string on GTK, which is why
+    /// `dialog_text` doubles `%` (PolyMeilex/rfd#343). rfd 0.18 (tauri-plugin-dialog 2.9)
+    /// fixed that, and then the doubling would show "50%%". This fails on that bump:
+    /// stop doubling `%` in `dialog_text` and update the tests that expect it.
+    #[test]
+    fn dialog_text_percent_doubling_matches_the_rfd_version() {
+        let lock = include_str!("../Cargo.lock");
+        let version = lock
+            .split("[[package]]")
+            .find(|package| package.trim_start().starts_with("name = \"rfd\""))
+            .and_then(|package| package.lines().find_map(|l| l.strip_prefix("version = ")))
+            .expect("rfd is in Cargo.lock")
+            .trim_matches('"');
+        assert!(
+            version == "0.17.2",
+            "rfd is now {version}: if it no longer treats the text as a printf format string \
+             on GTK, remove the `%` doubling from `dialog_text`"
+        );
     }
 
     #[test]
