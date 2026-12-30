@@ -46,7 +46,7 @@ pub fn open(app: &AppHandle) {
         let _guard = OPENING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let existing = app.get_webview_window(WINDOW_LABEL);
             if CLOSING.load(Ordering::SeqCst) && existing.is_some() {
@@ -66,6 +66,8 @@ pub fn open(app: &AppHandle) {
                     match build(&app) {
                         Ok(window) => {
                             info!("Opened the dashboard window");
+                            // A slow build must not use up the time to show the window.
+                            deadline = Instant::now() + Duration::from_secs(5);
                             window
                         }
                         Err(e) => {
@@ -194,9 +196,10 @@ pub const EXPORT_SCRIPT: &str = r#"
         setTimeout(function () { fetching -= 1; tell(); }, 5000);
     }
     document.addEventListener('click', function (e) {
-        if (unclicked.length && e.target.closest && e.target.closest('a[download]')) {
-            settle(unclicked[0]);
-        }
+        if (!e.target.closest || !e.target.closest('a[download]')) { return; }
+        // The link can only belong to an export that finished loading.
+        var loaded = unclicked.filter(function (entry) { return entry.request.readyState === 4; });
+        if (loaded.length) { settle(loaded[0]); }
     }, true);
     var open = XMLHttpRequest.prototype.open;
     var send = XMLHttpRequest.prototype.send;
@@ -211,7 +214,7 @@ pub const EXPORT_SCRIPT: &str = r#"
             fetching += 1;
             tell();
             // Before loadend: the web UI hears that first and may click at once.
-            var entry = { settled: false };
+            var entry = { settled: false, request: this };
             unclicked.push(entry);
             this.addEventListener('loadend', function () {
                 if (this.status !== 200) { settle(entry); return; }

@@ -36,3 +36,41 @@ assert.deepEqual(click('http://localhost@external.example/help'), { prevented: t
 assert.deepEqual(click('javascript:void(0);'), { prevented: false, calls: 0 });
 }
 console.log('PASS blob export bypasses external opener; javascript: stays in-page; local and external links retain behavior');
+
+// A download click ends an export whose request finished, never one that still loads.
+{
+  const script = fs.readFileSync(__dirname + '/dashboard.rs', 'utf8').match(/EXPORT_SCRIPT: &str = r#"([\s\S]*?)"#/)[1];
+  const counts = [];
+  const timers = [];
+  let click;
+  class XMLHttpRequest {
+    constructor() { this.readyState = 0; this.listeners = []; }
+    open() { this.readyState = 1; }
+    send() {}
+    addEventListener(name, fn) { this.listeners.push(fn); }
+    finish(before) { this.readyState = 4; this.status = 200; if (before) { before(); } this.listeners.forEach(fn => fn.call(this)); }
+  }
+  const window = { addEventListener() {}, __TAURI_INTERNALS__: { invoke: (_, { count }) => { counts.push(count); return Promise.resolve(); } } };
+  window.top = window;
+  vm.runInNewContext(script, {
+    window, XMLHttpRequest, URL, location: { href: 'http://127.0.0.1:5600/' },
+    document: { addEventListener: (_, fn) => { click = fn; } },
+    setTimeout: (fn, delay) => timers.push({ fn, delay }),
+  });
+  const run = delay => timers.splice(0).forEach(t => t.delay <= delay ? t.fn() : timers.push(t));
+  const download = () => click({ target: { closest: () => ({}) } });
+  const get = path => { const request = new XMLHttpRequest(); request.open('GET', path); request.send(); return request; };
+  const all = get('/api/0/export');
+  const bucket = get('/api/0/buckets/b/export');
+  assert.equal(counts.at(-1), 2);
+  bucket.finish(download); // the web UI can click before our own loadend listener runs
+  run(300000);
+  assert.equal(counts.at(-1), 1, 'the full export is still loading');
+  download(); // a download that is no export, such as the work report
+  run(300000);
+  assert.equal(counts.at(-1), 1, 'another download does not end the full export');
+  all.finish(download);
+  run(5000);
+  assert.equal(counts.at(-1), 0);
+  console.log('PASS a download click ends only an export that finished loading');
+}
