@@ -9,7 +9,7 @@
   "windows": ["main"],
   "permissions": [
     "allow-open-external",
-    "core:webview:allow-set-webview-zoom",
-    "dialog:allow-message"
+    "allow-show-message",
+    "core:webview:allow-set-webview-zoom"
   ]
 }
