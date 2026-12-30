@@ -9,9 +9,10 @@
 //! So a start from the mount unpacks the image once into the cache directory and
 //! continues from there. The runtime stays, but nothing reads from it any more.
 
-use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, File, TryLockError};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,8 +24,10 @@ use crate::host_env;
 const ROOT: &str = "squashfs-root";
 /// Written last. Holds the size of the copy, to notice one that lost files since.
 const COMPLETE: &str = "complete";
-/// Marks a copy that is still being written; the process id follows.
-const UNFINISHED: &str = "unfinished-";
+/// A copy that is still being written. Only the holder of `LOCK` touches it.
+const UNFINISHED: &str = "unfinished";
+/// Held while a start looks for its copy, makes it and removes old ones.
+const LOCK: &str = "lock";
 
 /// The directory that holds the copies, one per image.
 pub fn copies_dir() -> Option<PathBuf> {
@@ -41,7 +44,7 @@ pub fn continue_from_copy() {
     let result = copies_dir()
         .ok_or_else(|| io::Error::other("no cache directory"))
         .and_then(|copies| copy_of(&image, &copies))
-        .and_then(|root| Err(enter(&root, &image, &mount)));
+        .and_then(|copy| Err(enter(&copy, &image, &mount)));
     if let Err::<(), _>(e) = result {
         eprintln!("aw-tauri keeps running from the AppImage's mount, which can prevent the computer from suspending: {e}");
     }
@@ -59,7 +62,8 @@ fn mounted_image() -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Replaces this process by the copy's `AppRun`. Returns only if that fails.
-fn enter(root: &Path, image: &Path, mount: &Path) -> io::Error {
+fn enter(copy: &Copy, image: &Path, mount: &Path) -> io::Error {
+    let root = &copy.root;
     let mut command = Command::new(root.join("AppRun"));
     // The first AppRun pointed the environment into the mount.
     host_env::leave_mount(&mut command, mount);
@@ -75,22 +79,59 @@ fn enter(root: &Path, image: &Path, mount: &Path) -> io::Error {
         .exec()
 }
 
+/// An unpacked image that no other start removes while this is open.
+struct Copy {
+    root: PathBuf,
+    _in_use: File,
+}
+
 /// The unpacked copy of `image` in `copies`, which is created if it isn't there.
-fn copy_of(image: &Path, copies: &Path) -> io::Result<PathBuf> {
+fn copy_of(image: &Path, copies: &Path) -> io::Result<Copy> {
     let name = copy_name(image)?;
     let copy = copies.join(&name);
-    let root = copy.join(ROOT);
-    if !is_complete(&copy) {
-        if copy.exists() {
-            if in_use(&copy) {
-                return Err(io::Error::other("the copy on disk is damaged and in use"));
-            }
-            fs::remove_dir_all(&copy)?;
+    fs::create_dir_all(copies)?;
+    // Two login entries can start us twice at the same moment. The second one waits.
+    let lock = File::create(copies.join(LOCK))?;
+    lock.lock()?;
+    // At every start: the first one after an update is often started by the old version,
+    // and then has its lock.
+    for entry in fs::read_dir(copies)?.flatten() {
+        if entry.path().is_dir() && entry.file_name() != name {
+            remove_if_unused(&entry.path());
         }
-        remove_unused(copies, &name);
-        unpack(image, copies, &copy)?;
     }
-    Ok(root)
+    if !is_complete(&copy) {
+        if copy.exists() && !remove_if_unused(&copy) {
+            return Err(io::Error::other("the copy on disk is damaged and in use"));
+        }
+        unpack(image, &copies.join(UNFINISHED), &copy)?;
+    }
+    Ok(Copy {
+        root: copy.join(ROOT),
+        _in_use: mark_in_use(&copy)?,
+    })
+}
+
+/// Locks `copy` for this process, the program it turns into and everything that starts.
+fn mark_in_use(copy: &Path) -> io::Result<File> {
+    let dir = File::open(copy)?;
+    dir.lock_shared()?;
+    // SAFETY: changes a flag of a descriptor we own, so that `exec` keeps it open.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(dir)
+}
+
+/// Removes `copy` unless a program runs from it. Returns whether it is gone.
+fn remove_if_unused(copy: &Path) -> bool {
+    let Ok(dir) = File::open(copy) else {
+        return false;
+    };
+    match dir.try_lock() {
+        Ok(()) => fs::remove_dir_all(copy).is_ok(),
+        Err(TryLockError::WouldBlock | TryLockError::Error(_)) => false,
+    }
 }
 
 /// A different name for every version of the file, also when it is replaced in place.
@@ -101,15 +142,11 @@ fn copy_name(image: &Path) -> io::Result<OsString> {
     Ok(format!("{:x}-{modified:x}", meta.len()).into())
 }
 
-fn unpack(image: &Path, copies: &Path, copy: &Path) -> io::Result<()> {
-    let unfinished = copies.join(format!("{UNFINISHED}{}", std::process::id()));
-    fs::create_dir_all(&unfinished)?;
-    let result = unpack_into(image, &unfinished).and_then(|()| {
-        // Another start may have been faster. Its copy is as good as ours.
-        fs::rename(&unfinished, copy).or_else(|e| is_complete(copy).then_some(()).ok_or(e))
-    });
-    if unfinished.exists() {
-        let _ = fs::remove_dir_all(&unfinished);
+fn unpack(image: &Path, unfinished: &Path, copy: &Path) -> io::Result<()> {
+    fs::create_dir(unfinished)?;
+    let result = unpack_into(image, unfinished).and_then(|()| fs::rename(unfinished, copy));
+    if result.is_err() {
+        let _ = fs::remove_dir_all(unfinished);
     }
     result
 }
@@ -156,40 +193,9 @@ fn size_of(dir: &Path) -> io::Result<String> {
     Ok(format!("{entries} {bytes}"))
 }
 
-/// Removes the copies of other versions, except those a process still runs from.
-fn remove_unused(copies: &Path, keep: &OsStr) {
-    for entry in fs::read_dir(copies).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let writer = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(UNFINISHED))
-            .map(|pid| Path::new("/proc").join(pid));
-        let needed = match writer {
-            Some(process) => process.exists(),
-            None => name == keep || in_use(&entry.path()),
-        };
-        if !needed {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// Whether a process runs a program from `copy`.
-fn in_use(copy: &Path) -> bool {
-    let copy = copy.canonicalize().unwrap_or_else(|_| copy.to_path_buf());
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|process| {
-            fs::read_link(process.path().join("exe")).is_ok_and(|exe| exe.starts_with(&copy))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Stands in for an AppImage: unpacks a program and a data file.
     const IMAGE: &str = "#!/bin/sh
@@ -211,8 +217,14 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
 
         fn image(&self, script: &str) -> PathBuf {
             let image = self.0.join("aw.AppImage");
-            fs::write(&image, script).unwrap();
-            fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another process: a test running beside this one could pass our
+            // open file to its child, and then running the file fails with ETXTBSY.
+            let status = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+                .arg(script)
+                .arg(&image)
+                .status();
+            assert!(status.unwrap().success());
             image
         }
 
@@ -229,6 +241,7 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
             let entries = fs::read_dir(self.copies()).into_iter().flatten().flatten();
             entries
                 .map(|entry| entry.file_name().into_string().unwrap())
+                .filter(|name| name != LOCK)
                 .collect()
         }
     }
@@ -243,71 +256,93 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
     fn an_image_is_unpacked_once() {
         let scratch = Scratch::new("once");
         let image = scratch.image(IMAGE);
-        let root = copy_of(&image, &scratch.copies()).unwrap();
-        assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "data\n");
-        assert_eq!(copy_of(&image, &scratch.copies()).unwrap(), root);
+        let starts: Vec<_> = (0..4)
+            .map(|_| (image.clone(), scratch.copies()))
+            .map(|(image, copies)| std::thread::spawn(move || copy_of(&image, &copies).unwrap()))
+            .collect();
+        for start in starts {
+            let root = start.join().unwrap().root;
+            assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "data\n");
+        }
         assert_eq!(scratch.unpacked(), 1);
         assert_eq!(scratch.names().len(), 1);
     }
 
     #[test]
-    fn a_copy_that_lost_a_file_is_replaced() {
+    fn a_damaged_copy_is_replaced_unless_it_is_in_use() {
         let scratch = Scratch::new("damaged");
         let image = scratch.image(IMAGE);
-        let root = copy_of(&image, &scratch.copies()).unwrap();
-        fs::remove_file(root.join("data")).unwrap();
-        copy_of(&image, &scratch.copies()).unwrap();
-        assert!(root.join("data").exists());
+        let copy = copy_of(&image, &scratch.copies()).unwrap();
+        let data = copy.root.join("data");
+        fs::remove_file(&data).unwrap();
+        assert!(copy_of(&image, &scratch.copies()).is_err());
+        drop(copy);
+        eventually(|| copy_of(&image, &scratch.copies()).is_ok());
+        assert!(data.exists());
         // Emptied, as after a power cut.
-        fs::write(root.join("data"), "").unwrap();
-        copy_of(&image, &scratch.copies()).unwrap();
-        assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "data\n");
+        fs::write(&data, "").unwrap();
+        eventually(|| copy_of(&image, &scratch.copies()).is_ok());
+        assert_eq!(fs::read_to_string(&data).unwrap(), "data\n");
     }
 
     #[test]
     fn an_update_removes_the_old_copy_once_nothing_runs_from_it() {
         let scratch = Scratch::new("update");
         let old = copy_of(&scratch.image(IMAGE), &scratch.copies()).unwrap();
-        let mut running = Command::new(old.join("AppRun")).arg("60").spawn().unwrap();
+        let old_root = old.root.clone();
+        // It gets the lock as the program does that we turn into.
+        let mut running = Command::new(old.root.join("AppRun"))
+            .arg("60")
+            .spawn()
+            .unwrap();
+        drop(old);
 
-        let second = scratch.image(&format!("{IMAGE}# 2\n"));
-        let second = copy_of(&second, &scratch.copies()).unwrap();
-        let kept = old.exists();
+        let image = scratch.image(&format!("{IMAGE}# 2\n"));
+        let second = copy_of(&image, &scratch.copies()).unwrap();
+        let kept = old_root.exists();
         running.kill().unwrap();
         running.wait().unwrap();
         assert!(kept, "removed the copy of a running program");
-        assert_ne!(old, second);
 
-        copy_of(
-            &scratch.image(&format!("{IMAGE}# third\n")),
-            &scratch.copies(),
-        )
-        .unwrap();
-        assert!(!old.exists() && !second.exists());
+        // The next start of the same version removes it.
+        eventually(|| copy_of(&image, &scratch.copies()).is_ok() && !old_root.exists());
+        assert!(second.root.exists());
+        assert_eq!(scratch.unpacked(), 2);
     }
 
     #[test]
     fn a_failed_unpack_leaves_nothing_behind() {
         let scratch = Scratch::new("failed");
-        for script in [
-            "#!/bin/sh\nmkdir squashfs-root; exit 1\n",
-            "#!/bin/sh\nmkdir squashfs-root\n",
+        for (script, reason) in [
+            (
+                "#!/bin/sh\nmkdir squashfs-root; exit 1\n",
+                "unpacking failed",
+            ),
+            ("#!/bin/sh\nmkdir squashfs-root\n", "has no AppRun"),
         ] {
-            assert!(copy_of(&scratch.image(script), &scratch.copies()).is_err());
+            let error = copy_of(&scratch.image(script), &scratch.copies()).err();
+            assert!(error.unwrap().to_string().contains(reason));
             assert_eq!(scratch.names(), Vec::<String>::new());
         }
     }
 
     #[test]
-    fn only_the_leftovers_of_a_dead_process_are_removed() {
-        let scratch = Scratch::new("leftovers");
-        let ours = format!("{UNFINISHED}{}", std::process::id());
-        // Larger than any process id Linux gives out.
-        let dead = format!("{UNFINISHED}4194305");
-        for name in [&ours, &dead] {
-            fs::create_dir_all(scratch.copies().join(name)).unwrap();
+    fn an_interrupted_unpack_does_not_stop_the_next_one() {
+        let scratch = Scratch::new("interrupted");
+        fs::create_dir_all(scratch.copies().join(UNFINISHED).join(ROOT)).unwrap();
+        copy_of(&scratch.image(IMAGE), &scratch.copies()).unwrap();
+        assert_eq!(scratch.names().len(), 1);
+    }
+
+    /// Repeats `step` until it succeeds. A test beside this one may have passed our lock
+    /// to its child, which has it for a moment after we let go.
+    fn eventually(step: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if step() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        remove_unused(&scratch.copies(), OsStr::new("current"));
-        assert_eq!(scratch.names(), vec![ours]);
+        panic!("still in use after 5 seconds");
     }
 }

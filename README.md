@@ -311,7 +311,7 @@ Check that your watcher binaries are in one of the [discovery paths](#module-dis
 
 ### AppImage: a copy in the cache directory
 
-The AppImage unpacks itself once per version into `~/.cache/activitywatch/aw-tauri/appimage` (about 320 MB) and runs from there. Programs that run from an AppImage's mount can prevent the computer from suspending. The copy of the previous version is removed when the new one first starts. You can delete the directory while ActivityWatch is not running.
+The AppImage unpacks itself once per version into `~/.cache/activitywatch/aw-tauri/appimage` (about 320 MB) and runs from there. Programs that run from an AppImage's mount can prevent the computer from suspending. The copy of a previous version is removed at the next start after nothing runs from it any more. You can delete the directory while ActivityWatch is not running.
 
 ### Blank webview
 
