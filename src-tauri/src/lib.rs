@@ -20,6 +20,8 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(target_os = "linux")]
+mod appimage_copy;
 mod autostart;
 mod autostart_entry;
 mod config_edit;
@@ -40,6 +42,8 @@ mod update_channel;
 mod updater_ui;
 mod webkit_env;
 
+#[cfg(target_os = "linux")]
+pub use appimage_copy::continue_from_copy;
 pub use autostart_entry::drop_foreign_appimage_env;
 pub use profile::{export_profile, is_testing, resolve_profile, DEFAULT_PROFILE, TESTING_PROFILE};
 pub use webkit_env::apply as apply_webkit_env_workarounds;

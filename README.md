@@ -197,6 +197,7 @@ aw-tauri/
 │   │   ├── lib.rs         # Application setup: Tauri builder, server, tray, config
 │   │   ├── manager.rs     # Module manager: discovery, lifecycle, crash recovery
 │   │   ├── autostart.rs   # Start-at-login: OS registration kept in sync with config
+│   │   ├── appimage_copy.rs # Linux: runs the AppImage from a copy on disk, not its mount
 │   │   ├── dirs.rs        # Platform-specific directory resolution
 │   │   ├── profile.rs     # --profile / AW_PROFILE resolution
 │   │   └── logging.rs     # Log setup with fern, rotation at 32 MB
@@ -307,6 +308,10 @@ If this happens at login, disable one of the two ActivityWatch startup entries. 
 ### Modules not discovered
 
 Check that your watcher binaries are in one of the [discovery paths](#module-discovery-paths) or add a custom path to `discovery_paths` in your config. On Unix, ensure the binaries have execute permission.
+
+### AppImage: a copy in the cache directory
+
+The AppImage unpacks itself once per version into `~/.cache/activitywatch/aw-tauri/appimage` (about 320 MB) and runs from there. Programs that run from an AppImage's mount can prevent the computer from suspending. The copy of the previous version is removed when the new one first starts. You can delete the directory while ActivityWatch is not running.
 
 ### Blank webview
 

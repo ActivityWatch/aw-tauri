@@ -37,8 +37,11 @@ fn main() {
     // Before anything spawns threads or initializes GTK/WebKit. The foreign
     // APPIMAGE check comes first: the WebKit workaround keys off APPIMAGE too.
     aw_tauri_lib::drop_foreign_appimage_env();
-    aw_tauri_lib::apply_webkit_env_workarounds();
     let cli = Cli::parse();
+    // Starts the program again, so only `--help` and wrong options come before it.
+    #[cfg(target_os = "linux")]
+    aw_tauri_lib::continue_from_copy();
+    aw_tauri_lib::apply_webkit_env_workarounds();
     let profile = match aw_tauri_lib::resolve_profile(cli.profile.as_deref(), cli.testing) {
         Ok(p) => p,
         Err(e) => {

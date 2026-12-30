@@ -44,7 +44,19 @@ impl AppDir {
     }
 
     fn contains(&self, path: &Path) -> bool {
-        path.starts_with(&self.path) || path.starts_with(&self.resolved)
+        path.starts_with(&self.path) || path.starts_with(&self.resolved) || in_a_copy(path)
+    }
+}
+
+/// Whether `path` is in an unpacked copy of our AppImage. After an update the new
+/// version starts with variables that still name the old version's copy.
+fn in_a_copy(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::appimage_copy::copies_dir().is_some_and(|dir| path.starts_with(dir));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
     }
 }
 
@@ -99,6 +111,12 @@ fn leave_appimage(command: &mut Command, appdir: &AppDir) {
     {
         command.current_dir(dir);
     }
+}
+
+/// Prepares `command` to run outside the AppImage mounted at `mount`.
+#[cfg(target_os = "linux")]
+pub fn leave_mount(command: &mut Command, mount: &Path) {
+    leave_appimage(command, &AppDir::new(mount.to_path_buf()));
 }
 
 /// A command for the module at `program`, with the user's environment if it is not
@@ -215,6 +233,15 @@ mod tests {
         ]);
         assert_eq!(env["PATH"], "/home/me/bin:/usr/bin:/bin");
         assert_eq!(env["LD_LIBRARY_PATH"], "/opt/cuda/lib");
+    }
+
+    #[test]
+    fn entries_of_an_older_versions_copy_are_removed() {
+        let copies = crate::appimage_copy::copies_dir().unwrap();
+        let old = copies.join("1-2/squashfs-root/usr/lib");
+        let value = format!("/tmp/.mount_actiAB/usr/lib:{}:/opt/lib", old.display());
+        let env = cleaned(&[("LD_LIBRARY_PATH", &value)]);
+        assert_eq!(env["LD_LIBRARY_PATH"], "/opt/lib");
     }
 
     #[test]
