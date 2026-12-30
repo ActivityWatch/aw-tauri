@@ -523,14 +523,15 @@ mod one_time_code_tests {
 
     /// One-shot loopback server: answers a single request with `response`, and sends
     /// the raw request text back through the channel.
-    fn serve_once(response: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
-        serve("127.0.0.1:0", vec![response])
+    fn serve_once(response: impl Into<String>) -> (u16, std::sync::mpsc::Receiver<String>) {
+        serve("127.0.0.1:0", [response.into()])
     }
 
     fn serve(
         address: &str,
-        responses: Vec<&'static str>,
+        responses: impl IntoIterator<Item = impl Into<String>>,
     ) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let responses: Vec<String> = responses.into_iter().map(Into::into).collect();
         let listener = TcpListener::bind(address).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -757,22 +758,39 @@ mod one_time_code_tests {
     }
 
     #[test]
-    fn refused_redirected_or_invalid_code_responses_open_without_the_key() {
+    fn refused_or_invalid_code_responses_open_without_the_key() {
         for response in [
             "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
         ] {
-            let (port, _) = serve_once(response);
+            let (port, requests) = serve_once(response);
             let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
             assert_eq!(
                 dashboard_target(&dashboard, Some("s3cret")),
                 crate::build_dashboard_url("127.0.0.1", port, None)
             );
+            requests.recv_timeout(Duration::from_secs(5)).unwrap();
         }
+    }
+
+    #[test]
+    fn redirects_are_not_followed_and_open_without_the_key() {
+        let (target_port, target_requests) = serve_once(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"leaked\"}",
+        );
+        let (port, requests) = serve_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/api/0/auth/code\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        assert_eq!(
+            dashboard_target(&dashboard, Some("s3cret")),
+            crate::build_dashboard_url("127.0.0.1", port, None)
+        );
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(target_requests.try_recv().is_err());
     }
 
     #[test]
