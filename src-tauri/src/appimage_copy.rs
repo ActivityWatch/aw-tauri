@@ -78,8 +78,32 @@ fn enter(copy: &Copy, image: &Path, mount: &Path) -> io::Error {
     command
         .args(std::env::args_os().skip(1))
         .env("APPIMAGE", image)
-        .env("APPDIR", root)
-        .exec()
+        .env("APPDIR", root);
+    exec_or_stay(&mut command)
+}
+
+/// Like `Command::exec`, but a failure leaves this process as it was. `exec` has already
+/// moved to the command's working directory and set the default `SIGPIPE` and an empty
+/// signal mask by then, and we go on running after a failure: a closed pipe on stderr
+/// would kill us, and relative paths would mean something else.
+fn exec_or_stay(command: &mut Command) -> io::Error {
+    let directory = std::env::current_dir();
+    // SAFETY: `signal` and `pthread_sigmask` only read and write this thread's state.
+    let mask = unsafe {
+        let mut mask = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
+        mask
+    };
+    let error = command.exec();
+    if let Ok(directory) = directory {
+        let _ = std::env::set_current_dir(directory);
+    }
+    // SAFETY: as above. Rust's start-up ignores SIGPIPE, and `exec` put the default back.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+    }
+    error
 }
 
 /// An unpacked image that no other start removes while this is open.
@@ -394,6 +418,43 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
         fs::create_dir_all(scratch.copies().join(UNFINISHED).join(ROOT)).unwrap();
         copy_of(&scratch.image(IMAGE), &scratch.copies()).unwrap();
         assert_eq!(scratch.names().len(), 1);
+    }
+
+    /// The working directory and the signal handling belong to the whole test process, so
+    /// the failing `exec` runs in a copy of the test binary that prints what is left.
+    #[test]
+    fn a_failed_exec_leaves_the_process_as_it_was() {
+        const CHILD: &str = "AW_TEST_FAILED_EXEC_DIR";
+        if let Some(elsewhere) = std::env::var_os(CHILD) {
+            let before = std::env::current_dir().unwrap();
+            let mut command = Command::new(Path::new(&elsewhere).join("not-a-program"));
+            command.current_dir(&elsewhere);
+            let error = exec_or_stay(&mut command);
+            // SAFETY: only reads the current handler.
+            let ignored = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut action);
+                action.sa_sigaction == libc::SIG_IGN
+            };
+            let same_dir = std::env::current_dir().unwrap() == before;
+            println!(
+                "result: {} {ignored} {same_dir}",
+                error.kind() == io::ErrorKind::NotFound
+            );
+            return;
+        }
+        let scratch = Scratch::new("failed-exec");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("appimage_copy::tests::a_failed_exec_leaves_the_process_as_it_was")
+            .env(CHILD, &scratch.0)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.contains("result: true true true"),
+            "the process was left changed: {output}"
+        );
     }
 
     /// Repeats `step` until it succeeds. A test beside this one may have passed our lock
