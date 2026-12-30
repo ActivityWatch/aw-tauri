@@ -11,7 +11,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -195,7 +195,23 @@ fn unpack_into(image: &Path, dir: &Path) -> io::Result<()> {
     if !dir.join(ROOT).join("AppRun").exists() {
         return Err(io::Error::other("the unpacked image has no AppRun"));
     }
-    fs::write(dir.join(COMPLETE), size_of(&dir.join(ROOT))?)
+    let size = size_of(&dir.join(ROOT))?;
+    // After a power cut, some file systems have the right length for a file whose content
+    // was never written. So the content goes to disk before the record that it is complete.
+    write_out(dir)?;
+    let mut complete = File::create(dir.join(COMPLETE))?;
+    complete.write_all(size.as_bytes())?;
+    complete.sync_all()
+}
+
+/// Waits until the file system that has `dir` is written to disk.
+fn write_out(dir: &Path) -> io::Result<()> {
+    let dir = File::open(dir)?;
+    // SAFETY: takes a descriptor that is open for the whole call.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn is_complete(copy: &Path) -> bool {
@@ -204,8 +220,7 @@ fn is_complete(copy: &Path) -> bool {
     matches!((recorded, actual), (Ok(recorded), Ok(actual)) if recorded == actual)
 }
 
-/// Number of entries and bytes below `dir`. A copy that a cleaner went through, or
-/// that was not written out before a power cut, differs.
+/// Number of entries and bytes below `dir`. A copy that a cleaner went through differs.
 fn size_of(dir: &Path) -> io::Result<String> {
     let (mut entries, mut bytes) = (0u64, 0u64);
     let mut pending = vec![dir.to_path_buf()];
