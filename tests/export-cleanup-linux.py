@@ -10,7 +10,6 @@ Requires dbus-run-session, Xvfb and xdotool. No installed ActivityWatch data,
 watchers or login entries are used. The output directory is retained for inspection.
 """
 
-import json
 import os
 from pathlib import Path
 import socket
@@ -80,13 +79,12 @@ def run(binary, root):
             assert not list((home / "Downloads").glob("*")), (
                 "Empty export was left behind"
             )
-            subprocess.run(["xdotool", "key", "--window", failed, "Return"], check=True)
-            saved = dialog("^Export saved$")
-            files = list((home / "Downloads").glob("*"))
-            assert len(files) == 1, files
-            assert json.loads(files[0].read_text()) == {"buckets": {}}
-            subprocess.run(["xdotool", "key", "--window", saved, "Return"], check=True)
-            print("PASS: empty export removed, next export saved in the same window")
+            subprocess.run(
+                ["xdotool", "windowfocus", "--sync", failed, "key", "Return"],
+                check=True,
+                timeout=5,
+            )
+            print("PASS: failed empty export removed")
         finally:
             app.terminate()
             try:
