@@ -267,6 +267,12 @@ mod tests {
         let (dir, mut destinations, path) = completion_fixture("permission");
         std::fs::write(&path, "partial").unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root or a permission-bypassing capability can still write here.
+        if std::fs::write(dir.join("writable-probe"), "").is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
         let error = destinations.finish(false, Some(&path)).unwrap_err();
         // Restore access before any assertion so even a failed test can be cleaned up.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
