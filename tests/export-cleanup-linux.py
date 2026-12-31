@@ -76,6 +76,18 @@ def run(binary, root):
                 raise RuntimeError(f"Missing dialog {title}; see {root / 'app.log'}")
 
             failed = dialog("^Export failed$")
+            native_log = (
+                home / ".cache/activitywatch/aw-tauri/log/aw-tauri.log"
+            ).read_text()
+            assert "Download finished: success=true" in native_log, (
+                "Download never finished"
+            )
+            assert "The failed download was removed." in native_log, (
+                "Cleanup was not confirmed"
+            )
+            assert (home / "Downloads").is_dir(), (
+                "Download destination was never created"
+            )
             assert not list((home / "Downloads").glob("*")), (
                 "Empty export was left behind"
             )
