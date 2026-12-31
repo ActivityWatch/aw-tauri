@@ -20,11 +20,16 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(target_os = "linux")]
+mod appimage_copy;
 mod autostart;
 mod autostart_entry;
 mod config_edit;
 mod dirs;
 mod downloads;
+#[cfg(target_os = "linux")]
+mod gnome_extension;
+mod host_env;
 mod logging;
 mod manager;
 mod mini;
@@ -37,6 +42,8 @@ mod update_channel;
 mod updater_ui;
 mod webkit_env;
 
+#[cfg(target_os = "linux")]
+pub use appimage_copy::continue_from_copy;
 pub use autostart_entry::drop_foreign_appimage_env;
 pub use profile::{export_profile, is_testing, resolve_profile, DEFAULT_PROFILE, TESTING_PROFILE};
 pub use webkit_env::apply as apply_webkit_env_workarounds;
@@ -1689,9 +1696,9 @@ fn greet(name: &str) -> String {
 }
 
 #[tauri::command]
-fn open_external(url: String, app: tauri::AppHandle) {
+fn open_external(url: String) {
     open_external_with(&url, |url| {
-        if let Err(e) = app.opener().open_url(url, None::<&str>) {
+        if let Err(e) = host_env::open_detached(url) {
             warn!("Failed to open URL in browser: {}", e);
         }
     });
@@ -2138,7 +2145,11 @@ pub fn run() {
                 .on_download(move |webview, event| {
                     match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
-                            let resolved = webview.app_handle().path().download_dir()
+                            // Without ~/.config/user-dirs.dirs (Linux without xdg-user-dirs)
+                            // no download folder is known: save to ~/Downloads.
+                            let paths = webview.app_handle().path();
+                            let resolved = paths.download_dir()
+                                .or_else(|_| paths.home_dir().map(|home| home.join("Downloads")))
                                 .map_err(|error| error.to_string())
                                 .and_then(|dir| download_destinations.lock()
                                     .map_err(|_| "Download destination tracking unavailable".to_string())?
@@ -2331,7 +2342,7 @@ pub fn run() {
                             Err(e) => eprintln!("Failed to get log folder: {e}"),
                         }
                     } else if event.id().0 == manager::SUPPORT_ID {
-                        if let Err(e) = app.opener().open_url(manager::SUPPORT_URL, None::<&str>) {
+                        if let Err(e) = host_env::open_detached(manager::SUPPORT_URL) {
                             warn!("Failed to open support page: {}", e);
                         }
                     } else if event.id().0 == autostart::MENU_ID {
