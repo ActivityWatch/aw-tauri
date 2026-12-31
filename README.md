@@ -309,9 +309,9 @@ If this happens at login, disable one of the two ActivityWatch startup entries. 
 
 Check that your watcher binaries are in one of the [discovery paths](#module-discovery-paths) or add a custom path to `discovery_paths` in your config. On Unix, ensure the binaries have execute permission.
 
-### AppImage: a copy in the cache directory
+### AppImage: a copy in the data directory
 
-The AppImage unpacks itself once per version into `~/.cache/activitywatch/aw-tauri/appimage` (about 320 MB) and runs from there. Programs that run from an AppImage's mount can prevent the computer from suspending. The copy of a previous version is removed at the next start after nothing runs from it any more. You can delete the directory while ActivityWatch is not running.
+The AppImage unpacks itself once per version into `~/.local/share/activitywatch/aw-tauri/appimage` (about 320 MB) and runs from there. Programs that run from an AppImage's mount can prevent the computer from suspending. The copy of a previous version is removed at the next start after nothing runs from it any more. You can delete the directory while ActivityWatch is not running.
 
 ### Blank webview
 
