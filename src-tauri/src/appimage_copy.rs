@@ -6,7 +6,7 @@
 //! can't be frozen. After 20 seconds the kernel gives up and the computer stays
 //! awake (ActivityWatch/aw-tauri#446, ActivityWatch/activitywatch#1207).
 //!
-//! So a start from the mount unpacks the image once into the cache directory and
+//! So a start from the mount unpacks the image once into the data directory and
 //! continues from there. The runtime stays, but nothing reads from it any more.
 
 use std::ffi::OsString;
@@ -29,13 +29,15 @@ const UNFINISHED: &str = "unfinished";
 /// Held while a start looks for its copy, makes it and removes old ones.
 const LOCK: &str = "lock";
 
-/// The directory that holds the copies, one per image.
+/// The directory that holds the copies, one per image. Not in `~/.cache`: people and
+/// cleaning programs empty that while we run, and then a watcher that crashes can't be
+/// started again.
 pub fn copies_dir() -> Option<PathBuf> {
-    Some(::dirs::cache_dir()?.join("activitywatch/aw-tauri/appimage"))
+    Some(::dirs::data_local_dir()?.join("activitywatch/aw-tauri/appimage"))
 }
 
 /// Continues from a copy on disk if we run from an AppImage's mount. Returns if we
-/// don't, or if there can be no copy (disk full, a cache directory that forbids
+/// don't, or if there can be no copy (disk full, a data directory that forbids
 /// programs): the mount works too, apart from suspend.
 pub fn continue_from_copy() {
     let Some((image, mount)) = mounted_image() else {
@@ -45,7 +47,7 @@ pub fn continue_from_copy() {
         return;
     };
     let result = copies_dir()
-        .ok_or_else(|| io::Error::other("no cache directory"))
+        .ok_or_else(|| io::Error::other("no data directory"))
         .and_then(|copies| copy_of(&image, &copies))
         .and_then(|copy| Err(enter(&copy, &image, &mount)));
     if let Err::<(), _>(e) = result {
@@ -418,6 +420,13 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
         fs::create_dir_all(scratch.copies().join(UNFINISHED).join(ROOT)).unwrap();
         copy_of(&scratch.image(IMAGE), &scratch.copies()).unwrap();
         assert_eq!(scratch.names().len(), 1);
+    }
+
+    #[test]
+    fn the_copies_are_not_in_the_cache_directory() {
+        assert!(!copies_dir()
+            .unwrap()
+            .starts_with(::dirs::cache_dir().unwrap()));
     }
 
     /// The working directory and the signal handling belong to the whole test process, so

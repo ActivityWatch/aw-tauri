@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn entries_of_an_older_versions_copy_are_removed() {
         let copies = crate::appimage_copy::copies_dir().unwrap();
-        // The cache directory can be behind a link.
+        // The data directory can be behind a link.
         let resolved = copies.canonicalize().unwrap_or_else(|_| copies.clone());
         let [old, old_resolved] =
             [copies, resolved].map(|dir| dir.join("1-2/squashfs-root/usr/lib"));
