@@ -2124,7 +2124,6 @@ pub fn run() {
                     .port_or_known_default()
                     .expect("Dashboard HTTP URL must have a port")
                     .to_string();
-                let navigation_app = app.handle().clone();
                 let navigation_dashboard = dashboard_url.clone();
                 let _main_window = WebviewWindowBuilder::new(
                     app,
@@ -2138,7 +2137,7 @@ pub fn run() {
                 .on_navigation(move |url| {
                     let stays = stays_in_main_window(url, &navigation_dashboard);
                     if !stays {
-                        open_external(url.to_string(), navigation_app.clone());
+                        open_external(url.to_string());
                     }
                     stays
                 })
