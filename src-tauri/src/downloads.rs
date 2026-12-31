@@ -148,6 +148,7 @@ mod tests {
 
     fn completion_fixture(name: &str) -> (PathBuf, Destinations, PathBuf) {
         let dir = std::env::temp_dir().join(format!("aw-finish-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut destinations = Destinations::default();
         let path = destinations

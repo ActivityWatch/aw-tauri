@@ -79,18 +79,14 @@ def run(binary, root):
             native_log = (
                 home / ".cache/activitywatch/aw-tauri/log/aw-tauri.log"
             ).read_text()
-            assert "Download finished: success=true" in native_log, (
-                "Download never finished"
-            )
-            assert "The failed download was removed." in native_log, (
-                "Cleanup was not confirmed"
-            )
-            assert (home / "Downloads").is_dir(), (
-                "Download destination was never created"
-            )
-            assert not list((home / "Downloads").glob("*")), (
-                "Empty export was left behind"
-            )
+            if "Download finished: success=true" not in native_log:
+                raise AssertionError("Download never finished")
+            if "The failed download was removed." not in native_log:
+                raise AssertionError("Cleanup was not confirmed")
+            if not (home / "Downloads").is_dir():
+                raise AssertionError("Download destination was never created")
+            if list((home / "Downloads").glob("*")):
+                raise AssertionError("Empty export was left behind")
             subprocess.run(
                 ["xdotool", "windowfocus", "--sync", failed, "key", "Return"],
                 check=True,
