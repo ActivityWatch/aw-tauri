@@ -422,8 +422,6 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
         assert_eq!(scratch.names().len(), 1);
     }
 
-    /// The working directory and the signal handling belong to the whole test process, so
-    /// the failing `exec` runs in a copy of the test binary that prints what is left.
     #[test]
     fn the_copies_are_not_in_the_cache_directory() {
         assert!(!copies_dir()
@@ -431,6 +429,8 @@ mkdir squashfs-root && cp /bin/sleep squashfs-root/AppRun && echo data > squashf
             .starts_with(::dirs::cache_dir().unwrap()));
     }
 
+    /// The working directory and the signal handling belong to the whole test process, so
+    /// the failing `exec` runs in a copy of the test binary that prints what is left.
     #[test]
     fn a_failed_exec_leaves_the_process_as_it_was() {
         const CHILD: &str = "AW_TEST_FAILED_EXEC_DIR";
