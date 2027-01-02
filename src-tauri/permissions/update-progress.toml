@@ -17,3 +17,8 @@ commands.allow = ["open_external"]
 identifier = "allow-greet"
 description = "Allows the greet command."
 commands.allow = ["greet"]
+
+[[permission]]
+identifier = "allow-exports-fetching"
+description = "Tell the app that the dashboard is still fetching an export"
+commands.allow = ["exports_fetching"]
