@@ -2143,10 +2143,13 @@ pub fn run() {
                         }
                         tauri::webview::DownloadEvent::Finished { path, success, .. } => {
                             info!("Download finished: success={success} path={path:?}");
-                            if success && downloads::is_empty(path.as_deref()) {
-                                warn!("The downloaded file is empty");
+                            let completed = download_destinations.lock()
+                                .map_err(|_| "Download destination tracking unavailable".to_string())
+                                .and_then(|mut destinations| destinations.finish(success, path.as_deref()));
+                            if let Err(message) = completed {
+                                warn!("Export failed: {message}");
                                 webview.app_handle().dialog()
-                                    .message("The exported file is empty: your data was not saved. The server could not finish the export; the reason is in the log (tray menu, \"Open log folder\").")
+                                    .message(dialog_text(message))
                                     .kind(MessageDialogKind::Error)
                                     .title("Export failed")
                                     .show(|_| {});
@@ -2155,12 +2158,6 @@ pub fn run() {
                                     .message(message)
                                     .kind(MessageDialogKind::Info)
                                     .title("Export saved")
-                                    .show(|_| {});
-                            } else if !success {
-                                webview.app_handle().dialog()
-                                    .message("The native downloader reported a failure. A complete backup could not be confirmed. Check Downloads and available disk space before retrying.")
-                                    .kind(MessageDialogKind::Error)
-                                    .title("Export failed")
                                     .show(|_| {});
                             }
                             true

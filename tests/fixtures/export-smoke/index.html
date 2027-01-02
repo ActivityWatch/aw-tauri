@@ -1,0 +1,8 @@
+<!doctype html><html><meta charset="utf-8"><title>Export smoke fixture</title><body><h1>Native export completion fixture</h1><p>Synthetic blobs only.</p><script>
+function save(content) {
+ const a = document.createElement('a');
+ a.href = URL.createObjectURL(new Blob([content], {type:'application/json'}));
+ a.download = 'aw-buckets-export.json'; document.body.appendChild(a); a.click();
+}
+setTimeout(() => save(''), 4000);
+</script></body></html>
