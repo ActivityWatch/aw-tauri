@@ -1935,6 +1935,28 @@ fn close_update_progress(app: AppHandle) {
     updater_ui::close_progress_window(&app);
 }
 
+/// Starts a module that was left stopped, from the module-alert window.
+#[tauri::command]
+fn start_stopped_module(app: AppHandle, name: String) {
+    info!("Start of {name} requested from the module-alert window");
+    let state = app.state::<RestartState>();
+    manager::start_stopped_module(&state.manager, &state.datastore, &name);
+}
+
+/// Shows aw-tauri.log in the file manager. An error names the path, so the
+/// user can still get there without one.
+#[tauri::command]
+fn open_log_folder(app: AppHandle) -> Result<(), String> {
+    let log_path = logging::get_log_path().map_err(|e| e.to_string())?;
+    app.opener().reveal_item_in_dir(&log_path).map_err(|e| {
+        warn!("Failed to open log folder: {e}");
+        format!(
+            "Couldn’t open the folder. The log is {}",
+            log_path.display()
+        )
+    })
+}
+
 /// Whether the app is registered to start at login, according to the OS.
 #[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
@@ -2445,6 +2467,8 @@ pub fn run() {
             show_message,
             restart_app,
             close_update_progress,
+            start_stopped_module,
+            open_log_folder,
             get_autostart_enabled,
             set_autostart_enabled
         ])
