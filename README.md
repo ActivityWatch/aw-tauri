@@ -108,7 +108,7 @@ opt in.
 - `port` — Server port (default: 5600)
 - `discovery_paths` — Additional directories to search for `aw-*` module binaries
 - `autostart.enabled` — Register for OS autostart on login. Also toggleable at runtime via **Start at login** in the tray menu, which updates the OS registration *and* writes the new value back here. Editing it by hand takes effect on the next launch, in both directions (setting it to `false` removes an already-registered login item)
-- `autostart.minimized` — Start minimized to tray (if `false`, opens dashboard on launch)
+- `autostart.minimized` — Start minimized to tray. When `autostart.enabled` is `true`, setting this to `false` opens the dashboard on launch. When `autostart.enabled` is `false`, the dashboard stays hidden regardless of this setting; open it from the tray menu.
 - `autostart.modules` — Modules to start automatically. Each entry can be a string (`"aw-watcher-afk"`) or an object with args (`{ name = "aw-sync", args = "daemon" }`). `aw-sync` is opt-in, not included by default
 - `module_args` — Default args by module name, used when a module is launched from the tray menu or restarted after a crash. Lets you set args for a module *without* adding it to `autostart.modules` (e.g. `aw-watcher-vscode` above is launched manually from the tray, but still gets its args). If a module is listed in both places, the inline args on its `autostart.modules` entry take precedence.
 - Args strings are split on whitespace; use single or double quotes around an arg that contains spaces. On Windows, the argument splitter keeps backslashes as-is. TOML escaping still applies: for example, use `aw-sync = '--sync-dir "C:\Program Files\x"'` under `[module_args]` to keep backslashes literally. Double-quoted TOML strings require backslashes to be doubled. On macOS and Linux, shell rules apply after TOML parsing, and a backslash escapes the next character.
@@ -303,7 +303,12 @@ The Linux port-conflict smoke test runs a built binary against a local test serv
 
 If another application owns the server port, aw-tauri shows a dialog that says so, and exits when you close it. When the local `/api/0/info` endpoint identifies an ActivityWatch server, the dialog suggests quitting the other instance (such as aw-qt). Otherwise, it suggests stopping the application or choosing a different `--port`. The same dialog appears if a server takes the port while aw-tauri is starting. Mini mode has no window, so it sends the same text as a notification.
 
-If this happens at login, disable one of the two ActivityWatch startup entries. aw-tauri does not change aw-qt's startup settings.
+If this happens at login, both apps are set to start. On Linux and Windows, turn on "Start at login" in the app you want to keep: aw-tauri then removes aw-qt's startup entry of the same profile and shows a notification. An entry you have switched off yourself is left alone. On first start, if aw-tauri cannot confirm its own login entry, it also leaves aw-qt's entry alone rather than risk disabling the only working entry. An aw-qt release that does not do the same for aw-tauri leaves both entries on, so to go back to it, also turn off "Start at login" in aw-tauri.
+
+On macOS, aw-tauri leaves the classic app's login entries untouched. Turn off
+"Start at login" in the app you do not want before enabling it in the other
+app. Automatic takeover on macOS is deferred until approval state, launchd
+overrides and actual login behavior have been validated natively.
 
 ### Modules not discovered
 
