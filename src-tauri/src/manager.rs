@@ -338,8 +338,9 @@ impl ManagerState {
                 return RestartPlan::Skip;
             }
             module.pid = None;
-            module.run_state = Some(false);
         }
+        // Also when the very first start failed: switching it off must count as switched off.
+        module.run_state = Some(false);
         self.plan_restart(name)
     }
 
@@ -1274,6 +1275,17 @@ fn handle(
                                         ),
                                         module_alert_ui::StatusKind::Stopped,
                                     );
+                                    // Switched off before the alert was up: "Off" came first
+                                    let switched_off = state_clone
+                                        .lock()
+                                        .expect("Failed to acquire manager_state lock")
+                                        .is_switched_off(&name_clone);
+                                    if switched_off {
+                                        show_module_switched_off(
+                                            &event_tx_for_restart,
+                                            &name_clone,
+                                        );
+                                    }
                                 }
                                 retry_given_up_later(
                                     &state_clone,
