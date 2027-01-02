@@ -80,6 +80,9 @@ enum ModuleMessage {
         output: std::process::Output,
     },
     Init {},
+    StopRequested {
+        name: String,
+    },
     Notification {
         title: String,
         message: String,
@@ -117,6 +120,9 @@ struct Module {
     /// so a delayed restart can tell whether the module has been started, and possibly stopped
     /// again, since the crash it was scheduled for.
     generation: u64,
+    /// When the last start was requested; cleared when its `Started` message arrives. A spawn
+    /// that fails never reports back, so [`START_IN_FLIGHT`] bounds how long this counts.
+    start_requested_at: Option<Instant>,
     pending_shutdown: bool,
     /// Reached the restart limit: tried again every [`RETRY_GIVEN_UP`], without another alert,
     /// until it runs for [`STABLE_UPTIME`] or somebody starts or stops it.
@@ -142,6 +148,9 @@ impl Module {
         true
     }
 }
+
+/// How long after a start request the module counts as starting, before its `Started` arrives.
+const START_IN_FLIGHT: Duration = Duration::from_secs(5);
 
 /// Automatic restarts allowed before a module is left stopped.
 const MAX_AUTO_RESTARTS: u32 = 3;
@@ -214,6 +223,7 @@ impl ManagerState {
                     started_at: None,
                     restart_count: 0,
                     generation: 0,
+                    start_requested_at: None,
                     pending_shutdown: false,
                     given_up: false,
                     args,
@@ -246,6 +256,7 @@ impl ManagerState {
         info!("Started module: {name}");
         if let Some(module) = self.modules.get_mut(name) {
             module.run_state = Some(true);
+            module.start_requested_at = None;
             module.pid = Some(pid);
             module.started_at = Some(Instant::now());
             module.args = args;
@@ -319,6 +330,9 @@ impl ManagerState {
         if module.generation != generation {
             return RestartPlan::Skip;
         }
+        // This start produced no process, so it is no longer in flight. Without this a click or the
+        // alert's Start button within the next few seconds is mistaken for a second click on it.
+        module.start_requested_at = None;
         if module.pid.is_some() {
             if module.pid != replaces {
                 return RestartPlan::Skip;
@@ -378,6 +392,7 @@ impl ManagerState {
         if !self.is_module_running(name) {
             if let Some(module) = self.modules.get_mut(name) {
                 module.generation += 1;
+                module.start_requested_at = Some(Instant::now());
                 // Clear a previous stop at the request, not at the async Started message:
                 // a stop issued while the spawn is in flight must remain in effect.
                 module.pending_shutdown = false;
@@ -403,6 +418,13 @@ impl ManagerState {
             // does not restart after its delay expires.
             module.pending_shutdown = true;
             module.given_up = false;
+            if module.pid.is_none() {
+                // No child remains to send Stopped. Wake the handler so it can publish Off
+                // without holding the manager lock on this (possibly UI) thread.
+                let _ = self.tx.send(ModuleMessage::StopRequested {
+                    name: name.to_string(),
+                });
+            }
             if let Some(pid) = module.pid {
                 if let Err(e) = send_sigterm(pid) {
                     error!("Failed to send SIGTERM to module {name}: {e}");
@@ -431,6 +453,10 @@ impl ManagerState {
         if self.is_switched_on(name) {
             self.stop_module(name);
             Some(false)
+        } else if self.is_start_in_flight(name) {
+            // Even after a stop request the original spawn can still report Started.
+            // Keep that stop request: another spawn would leave an untracked copy.
+            Some(!self.modules[name].pending_shutdown)
         } else {
             // A manual start is a fresh start: re-arm automatic restarts (even after the limit
             // was hit) and don't report it as a crash recovery.
@@ -446,6 +472,24 @@ impl ManagerState {
     /// on (see `modules_snapshot`), so a click ends the tries.
     fn is_switched_on(&self, name: &str) -> bool {
         self.is_module_running(name) || self.modules.get(name).is_some_and(|m| m.given_up)
+    }
+
+    /// Whether `name` is stopped because a stop was requested. False while a replacement for it
+    /// is being started, and for a given-up one, which is still tried again.
+    fn is_switched_off(&self, name: &str) -> bool {
+        self.modules.get(name).is_some_and(|module| {
+            module.pending_shutdown && !module.given_up && module.run_state == Some(false)
+        })
+    }
+
+    /// Whether a start was requested and its `Started` message hasn't arrived yet, so the module
+    /// is not running by `run_state` but a second spawn would still double it.
+    fn is_start_in_flight(&self, name: &str) -> bool {
+        self.modules.get(name).is_some_and(|module| {
+            module
+                .start_requested_at
+                .is_some_and(|t| t.elapsed() < START_IN_FLIGHT)
+        })
     }
 
     fn is_module_running(&self, name: &str) -> bool {
@@ -473,6 +517,15 @@ impl ManagerState {
         }
         // Start or stop the module immediately
         if enabled {
+            if self.is_start_in_flight("aw-notify") {
+                // Turning notifications back on can reuse the pending spawn. Clearing its
+                // stop request is enough; don't spawn a copy or discard its eventual PID.
+                if let Some(module) = self.modules.get_mut("aw-notify") {
+                    module.pending_shutdown = false;
+                    module.rearm();
+                }
+                return;
+            }
             if let Some(module) = self.modules.get_mut("aw-notify") {
                 module.rearm();
                 module.pending_shutdown = false;
@@ -985,12 +1038,48 @@ pub(crate) fn handle_module_menu_click(
     name: &str,
 ) {
     let mut s = state.lock().expect("Failed to acquire manager_state lock");
+    click_module(&mut s, datastore, name);
+}
+
+/// Handles the start button of the module-alert window: what a click in the tray does for a
+/// stopped module. Does nothing if the module runs by now or is being started, so an old window
+/// can't stop it or start a second copy.
+/// Call on the main thread, like the tray handler: `set_notify_enabled` updates a menu item.
+pub(crate) fn start_stopped_module(
+    state: &Mutex<ManagerState>,
+    datastore: &aw_datastore::Datastore,
+    name: &str,
+) {
+    let mut s = state.lock().expect("Failed to acquire manager_state lock");
+    if s.is_module_running(name) {
+        return;
+    }
+    let in_flight = s.is_start_in_flight(name);
+    match s.modules.get_mut(name) {
+        // Still switched on, so a click in the tray would switch it off. Start it now instead of
+        // at the next try; if that try is being started already, it counts as the user's.
+        Some(module) if module.given_up => {
+            module.rearm();
+            if !in_flight {
+                s.start_module(name, None);
+            }
+        }
+        _ if in_flight => {}
+        _ => click_module(&mut s, datastore, name),
+    }
+}
+
+fn click_module(s: &mut ManagerState, datastore: &aw_datastore::Datastore, name: &str) {
     if name == NOTIFY_MODULE {
         if !s.modules.contains_key(name) {
             warn!("Ignoring tray click for unknown module {name}");
             return;
         }
         let enable = !s.is_switched_on(name);
+        // A click on a start in flight does nothing, except that it ends the tries of a given-up one
+        if enable && s.is_start_in_flight(name) {
+            return;
+        }
         if crate::write_notify_enabled(datastore, enable) {
             s.set_notify_enabled(enable);
         } else {
@@ -1060,7 +1149,8 @@ fn handle(
         }
 
         let event_tx_for_restart = event_tx.clone();
-        let mut recovered = None;
+        let mut started = None;
+        let mut switched_off = None;
         let snapshot = {
             let mut state_guard = state.lock().expect("Failed to acquire manager_state lock");
             match msg {
@@ -1075,8 +1165,10 @@ fn handle(
                     if name == "aw-awatcher" {
                         crate::gnome_extension::check_in_background();
                     }
-                    if was_recovery {
-                        recovered = Some(name);
+                    // A later try of a given-up module is reported once it lasts, by
+                    // `retry_given_up_later`: one that ends early gets no alert to correct this.
+                    if !state_guard.modules.get(&name).is_some_and(|m| m.given_up) {
+                        started = Some((name, was_recovery));
                     }
                 }
                 ModuleMessage::Stopped {
@@ -1108,7 +1200,11 @@ fn handle(
                             module.stop_after_restart_limit(generation);
                         }
                     }
-                    if plan != RestartPlan::Skip {
+                    let unexpected = plan != RestartPlan::Skip;
+                    if state_guard.is_switched_off(&name) {
+                        switched_off = Some(name.clone());
+                    }
+                    if unexpected {
                         let exited_zero = output.status.success();
                         thread::spawn(move || match plan {
                             RestartPlan::Skip => {}
@@ -1130,7 +1226,7 @@ fn handle(
                                         "Stopped unexpectedly. Restarting in {secs} seconds…\n\
                                          Automatic retry {attempt} of {MAX_AUTO_RESTARTS} — you don’t need to do anything yet."
                                     ),
-                                    module_alert_ui::StatusKind::Warning,
+                                    module_alert_ui::StatusKind::Restarting,
                                 );
 
                                 thread::sleep(Duration::from_secs(secs));
@@ -1147,6 +1243,14 @@ fn handle(
                                 // retry). Any start since the crash supersedes this retry.
                                 if module.generation != generation || module.pending_shutdown {
                                     debug!("Skipping automatic restart of {name_clone}: state changed during backoff");
+                                    let switched_off = state_guard.is_switched_off(&name_clone);
+                                    drop(state_guard);
+                                    if switched_off {
+                                        show_module_switched_off(
+                                            &event_tx_for_restart,
+                                            &name_clone,
+                                        );
+                                    }
                                     return;
                                 }
                                 module.restart_count = restart_count + 1;
@@ -1163,13 +1267,12 @@ fn handle(
                                         &event_tx_for_restart,
                                         &name_clone,
                                         &format!(
-                                            "Couldn’t restart after several tries. ActivityWatch goes on \
-                                             trying every {} minutes, until you switch it off in the tray menu.\n\n\
-                                             Open the ActivityWatch tray menu and choose Open log folder, \
-                                             then check the log for “{name_clone}” for the error details.",
+                                            "Still off after {MAX_AUTO_RESTARTS} automatic restarts. Tried again every \
+                                             {} minutes, until you switch it off in the tray menu.\n\
+                                             Anything it records is missing until it runs again.",
                                             RETRY_GIVEN_UP.as_secs() / 60
                                         ),
-                                        module_alert_ui::StatusKind::Warning,
+                                        module_alert_ui::StatusKind::Stopped,
                                     );
                                 }
                                 retry_given_up_later(
@@ -1186,7 +1289,15 @@ fn handle(
                         String::from_utf8_lossy(&output.stdout)
                     );
                     if output.status.success() {
-                        debug!(
+                        // The alert sends the user to the log, so what a module said before it
+                        // ended by itself has to be there, whatever its exit status.
+                        let level = if unexpected && !output.stderr.is_empty() {
+                            log::Level::Info
+                        } else {
+                            log::Level::Debug
+                        };
+                        log::log!(
+                            level,
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
@@ -1195,6 +1306,11 @@ fn handle(
                             "Module {name} stderr: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
+                    }
+                }
+                ModuleMessage::StopRequested { name } => {
+                    if state_guard.is_switched_off(&name) {
+                        switched_off = Some(name);
                     }
                 }
                 ModuleMessage::Init {} => {}
@@ -1210,14 +1326,16 @@ fn handle(
                 None
             }
         };
-        if let Some(name) = recovered {
-            // Module came back after a crash: update the open alert window in place, after the
-            // manager lock is released. Another module's alert may hold the alert lock while its
-            // window waits on the UI thread, which may be waiting for the manager lock (Quit).
-            show_module_recovered(&event_tx, &name);
-        }
         if let Some(snapshot) = snapshot {
             update_tray_menu(snapshot, &event_tx);
+        }
+        // Without the manager lock: this can wait for an alert window that is being built, which
+        // needs the UI thread, which may be waiting for the manager lock.
+        if let Some((name, was_recovery)) = started {
+            show_module_started(&event_tx, &name, was_recovery);
+        }
+        if let Some(name) = switched_off {
+            show_module_switched_off(&event_tx, &name);
         }
     }
 }
@@ -1746,7 +1864,39 @@ fn show_module_warning(
     module_alert_ui::show_or_update(app, module_name, message, kind);
 }
 
-/// Update the module-alert UI when a module comes back after a crash restart.
+/// Tell the module-alert window, if it is open, that a module runs again: after an automatic
+/// restart, or because the user started it (tray menu or the window's own button).
+/// Without that window only a recovery is worth a message.
+fn show_module_started(
+    event_tx: &Option<Sender<ManagerEvent>>,
+    module_name: &str,
+    was_recovery: bool,
+) {
+    if !was_recovery && (event_tx.is_some() || crate::is_daemon_mode()) {
+        return;
+    }
+    let message = "Started again. Checking that it keeps running…";
+    if let Some(tx) = event_tx {
+        let _ = tx.send(ManagerEvent::Notification {
+            title: "ActivityWatch".to_string(),
+            message: format!("{module_name}: running again"),
+        });
+        return;
+    }
+    if crate::is_daemon_mode() {
+        info!("{module_name}: recovered and running again");
+        return;
+    }
+    let app = get_app_handle();
+    module_alert_ui::update_if_open(
+        app,
+        module_name,
+        message,
+        module_alert_ui::StatusKind::Started,
+    );
+}
+
+/// Update the module-alert UI when a later try of a given-up module has lasted.
 /// Does not open a new window if the user already dismissed it.
 fn show_module_recovered(event_tx: &Option<Sender<ManagerEvent>>, module_name: &str) {
     let message = "Back up and running again.";
@@ -1762,7 +1912,25 @@ fn show_module_recovered(event_tx: &Option<Sender<ManagerEvent>>, module_name: &
         return;
     }
     let app = get_app_handle();
-    module_alert_ui::update_if_open(app, module_name, message, module_alert_ui::StatusKind::Ok);
+    module_alert_ui::update_if_open(
+        app,
+        module_name,
+        message,
+        module_alert_ui::StatusKind::Running,
+    );
+}
+
+/// Tell the module-alert window, if it is open, that the user switched a module off.
+fn show_module_switched_off(event_tx: &Option<Sender<ManagerEvent>>, module_name: &str) {
+    if event_tx.is_some() || crate::is_daemon_mode() {
+        return;
+    }
+    module_alert_ui::update_if_open(
+        get_app_handle(),
+        module_name,
+        "Switched off.",
+        module_alert_ui::StatusKind::Off,
+    );
 }
 
 fn send_tauri_notification(title: &str, message: &str) {
@@ -2153,6 +2321,7 @@ mod tests {
             started_at,
             restart_count,
             generation: 1,
+            start_requested_at: None,
             pending_shutdown: false,
             given_up: false,
             args: None,

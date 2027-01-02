@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "module-alert",
+  "description": "Capability for the buttons of the module alert window",
+  "windows": [
+    "module-alert"
+  ],
+  "permissions": [
+    "allow-start-stopped-module",
+    "allow-open-log-folder"
+  ]
+}

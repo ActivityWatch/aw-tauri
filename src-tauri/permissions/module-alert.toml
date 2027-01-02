@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-start-stopped-module"
+description = "Allows the module alert window to start a module that was left stopped."
+commands.allow = ["start_stopped_module"]
+
+[[permission]]
+identifier = "allow-open-log-folder"
+description = "Allows the module alert window to show the log in the file manager."
+commands.allow = ["open_log_folder"]
