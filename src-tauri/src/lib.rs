@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use tauri_plugin_autostart::MacosLauncher;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -40,6 +40,7 @@ mod server_error;
 mod toast_identity;
 mod update_channel;
 mod updater_ui;
+mod updates;
 mod webkit_env;
 
 #[cfg(target_os = "linux")]
@@ -1745,14 +1746,7 @@ fn build_updater(
     handle: &AppHandle,
     channel: update_channel::UpdateChannel,
 ) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater> {
-    let configured: Vec<tauri::Url> = handle
-        .config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|c| c.get("endpoints"))
-        .and_then(|e| serde_json::from_value(e.clone()).ok())
-        .unwrap_or_default();
+    let configured = updates::configured_endpoints(handle);
     let mut builder = handle
         .updater_builder()
         .version_comparator(|current, release| {
@@ -1775,7 +1769,11 @@ fn build_updater(
 /// Logs progress in 10% increments (rather than on every chunk) to avoid
 /// flooding the log file. Does **not** restart automatically — the user must
 /// click "Restart Now" in the progress dialog after install succeeds.
-async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_updater::Update) {
+/// Returns whether the update was installed.
+async fn download_and_install_update(
+    handle: AppHandle,
+    update: tauri_plugin_updater::Update,
+) -> bool {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     let update_version = update.version.clone();
@@ -1837,6 +1835,7 @@ async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_upd
         )
         .await;
 
+    let installed = install_result.is_ok();
     match install_result {
         Ok(()) => {
             info!(
@@ -1879,6 +1878,7 @@ async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_upd
             }
         }
     }
+    installed
 }
 
 /// Returns true if the user has opted out of update checks via
@@ -2310,6 +2310,10 @@ pub fn run() {
                         }
                     } else if event.id().0 == autostart::MENU_ID {
                         autostart::handle_menu_click(app);
+                    } else if event.id().0 == updates::BETA_MENU_ID {
+                        updates::handle_beta_click(app);
+                    } else if event.id().0 == updates::ABOUT_MENU_ID {
+                        updates::show_about(app);
                     } else if event.id().0 == manager::NOTIFY_TOGGLE_ID {
                         let mut state = manager_state
                             .lock()
@@ -2340,93 +2344,7 @@ pub fn run() {
             listen_for_lockfile();
 
             // Check for updates in the background
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if updates_disabled_via_env() {
-                    info!("Update check disabled via AW_DISABLE_AUTO_UPDATE");
-                    return;
-                }
-                if !get_config().updates.check {
-                    info!("Update check disabled via [updates] check = false");
-                    return;
-                }
-                info!("Checking for updates...");
-                info!(
-                    "Autoupdate configuration: auto_download = {}",
-                    get_config().updates.auto_download
-                );
-                let channel = get_config().updates.channel;
-                info!("Update channel: {}", channel.as_str());
-                match build_updater(&handle, channel) {
-                    Ok(updater) => match updater.check().await {
-                        Ok(Some(update)) => {
-                            let auto_download = get_config().updates.auto_download;
-                            if auto_download {
-                                info!(
-                                    "Update available: {}. Downloading and installing automatically...",
-                                    update.version
-                                );
-                                let handle2 = handle.clone();
-                                info!("Sending update notification for v{}...", update.version);
-                                match handle2
-                                    .notification()
-                                    .builder()
-                                    .title("ActivityWatch Update")
-                                    .body(format!(
-                                        "Downloading update v{}… You will be asked to restart when it is ready.",
-                                        update.version
-                                    ))
-                                    .show()
-                                {
-                                    Ok(_) => info!("Update notification sent."),
-                                    Err(e) => warn!("Failed to send update notification: {}", e),
-                                }
-                                tauri::async_runtime::spawn(download_and_install_update(
-                                    handle2, update,
-                                ));
-                            } else {
-                                info!(
-                                    "Update available: {}. Prompting user via dialog...",
-                                    update.version
-                                );
-                                let app_handle = handle.clone();
-                                let body =
-                                    update_prompt_body(&update.version, update.body.as_deref());
-                                app_handle
-                                    .dialog()
-                                    .message(body)
-                                    .title("Update Available")
-                                    .kind(MessageDialogKind::Info)
-                                    .buttons(MessageDialogButtons::OkCancelCustom(
-                                        "Download".to_string(),
-                                        "Not Now".to_string(),
-                                    ))
-                                    .show(move |approved| {
-                                        if approved {
-                                            info!(
-                                                "User approved download of update v{}. Starting download...",
-                                                update.version
-                                            );
-                                            let handle2 = handle.clone();
-                                            let update2 = update.clone();
-                                            tauri::async_runtime::spawn(
-                                                download_and_install_update(handle2, update2),
-                                            );
-                                        } else {
-                                            info!(
-                                                "User declined download of update v{}.",
-                                                update.version
-                                            );
-                                        }
-                                    });
-                            }
-                        }
-                        Ok(None) => info!("App is up to date."),
-                        Err(e) => warn!("Failed to check for updates: {}", e),
-                    },
-                    Err(e) => warn!("Failed to get updater: {}", e),
-                }
-            });
+            tauri::async_runtime::spawn(updates::check_for_updates(app.handle().clone()));
 
             Ok(())
         })

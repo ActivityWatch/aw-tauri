@@ -511,7 +511,7 @@ static TRAY_MENU_CACHE: Mutex<Option<TrayMenuCache>> = Mutex::new(None);
 
 /// Make a checkmark match `current()`, which another thread may change while `set_checked` waits
 /// for the main thread. Repeats until the value it set is still the current one.
-fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
+pub(crate) fn sync_checked(current: impl Fn() -> bool, set_checked: impl Fn(bool)) {
     loop {
         let checked = current();
         set_checked(checked);
@@ -616,6 +616,14 @@ fn build_tray_menu(
                 .expect("failed to create support menu item"),
         )
     };
+    let about = MenuItem::with_id(
+        app,
+        crate::updates::ABOUT_MENU_ID,
+        "About ActivityWatch",
+        true,
+        None::<&str>,
+    )
+    .expect("failed to create about menu item");
     let quit = MenuItem::with_id(app, "quit", "Quit ActivityWatch", true, None::<&str>)
         .expect("failed to create quit menu item");
 
@@ -656,6 +664,7 @@ fn build_tray_menu(
     let log_folder = MenuItem::with_id(app, "log_folder", "Open log folder", true, None::<&str>)
         .expect("Failed to create log folder menu item");
     let autostart_item = crate::autostart::build_menu_item(app);
+    let beta_item = crate::updates::build_beta_item(app);
     let notify_checked = NOTIFY_ENABLED_GLOBAL.load(AtomicOrdering::Relaxed);
     let notify_toggle_item = CheckMenuItem::with_id(
         app,
@@ -674,10 +683,16 @@ fn build_tray_menu(
         &separator,
         &notify_toggle_item,
         &autostart_item,
-        &config_folder,
+    ];
+    if let Some(beta_item) = beta_item.as_ref() {
+        items.push(beta_item);
+    }
+    items.extend([
+        &config_folder as &dyn tauri::menu::IsMenuItem<Wry>,
         &log_folder,
         &separator,
-    ];
+        &about,
+    ]);
     if let Some(support) = support.as_ref() {
         items.push(support);
     }
