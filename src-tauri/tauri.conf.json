@@ -34,7 +34,16 @@
       "endpoints": [
         "https://github.com/ActivityWatch/activitywatch/releases/latest/download/latest.json"
       ],
-      "dialog": false
+      "dialog": false,
+      "windows": {
+        "installerArgs": [
+          "/SILENT",
+          "/SUPPRESSMSGBOXES",
+          "/NORESTART",
+          "/FORCECLOSEAPPLICATIONS",
+          "/NORESTARTAPPLICATIONS"
+        ]
+      }
     }
   }
 }
