@@ -9,6 +9,7 @@ use std::{
     path::Path,
     sync::{mpsc, Arc},
     thread,
+    time::Duration,
 };
 use tao::{
     event::{Event, StartCause},
@@ -70,6 +71,7 @@ pub fn run() {
             }
         };
     let server_port = aw_config.port;
+    let api_key = aw_config.auth.api_key.clone().filter(|key| !key.is_empty());
     let notify_datastore = server_state.datastore.clone();
     let notify_opt_in = crate::read_notify_enabled(&notify_datastore);
     manager::set_supporter(crate::read_supporter(&notify_datastore));
@@ -158,7 +160,17 @@ pub fn run() {
             Event::UserEvent(MiniEvent::Menu(event)) => {
                 let id = event.id.0;
                 match id.as_str() {
-                    "open" => open_dashboard(dashboard_url.as_str()),
+                    "open" => {
+                        // Minting the code is a request to our own server; keep it off the
+                        // event loop so a slow answer cannot freeze the tray.
+                        let dashboard_url = dashboard_url.clone();
+                        let api_key = api_key.clone();
+                        thread::spawn(move || {
+                            open_dashboard(
+                                dashboard_target(&dashboard_url, api_key.as_deref()).as_str(),
+                            )
+                        });
+                    }
                     "quit" => {
                         if let Ok(mut state) = manager_state.lock() {
                             state.stop_modules();
@@ -367,6 +379,110 @@ fn startup_message(dashboard_url: &tauri::Url) -> String {
     format!("Running aw-tauri mini mode at {}", shown.as_str())
 }
 
+/// What the browser is sent to. With an API key set, `?token=<key>` would sit in the
+/// browser's argv (readable by other processes) and its history for good, so ask the
+/// server for a single-use code and open `#code=<code>` instead. Any failure opens the
+/// dashboard without a key, so its normal key prompt can recover. Our own server always
+/// has the endpoint, so there is no reason to fall back to the key in the address.
+fn dashboard_target(dashboard_url: &tauri::Url, api_key: Option<&str>) -> tauri::Url {
+    let Some(api_key) = api_key else {
+        return dashboard_url.clone();
+    };
+    match mint_code_with_retry(dashboard_url, api_key, mint_one_time_code, MINT_RETRY_DELAY) {
+        Ok(code) => code_dashboard_url(dashboard_url, &code),
+        Err(_) => {
+            warn!("Could not get a one-time code; opening the dashboard with its API key prompt");
+            let mut url = dashboard_url.clone();
+            url.set_query(None);
+            url
+        }
+    }
+}
+
+/// A click can arrive before our server has bound its port: `wait_for_listening`
+/// gives up after 30s, while Rocket may still be importing data then. The app
+/// already holds the key, so wait a moment for the listener instead of sending
+/// the user to the key prompt.
+const MINT_ATTEMPTS: u32 = 5;
+const MINT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Ask for a code, waiting out a port that is not open yet.
+///
+/// Only a connection that was never made is retried. A server that answered badly is
+/// not asked again: that would just multiply a real failure.
+fn mint_code_with_retry(
+    dashboard_url: &tauri::Url,
+    api_key: &str,
+    mint: impl Fn(&tauri::Url, &str) -> Result<String, CodeError>,
+    delay: Duration,
+) -> Result<String, CodeError> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match mint(dashboard_url, api_key) {
+            Ok(code) => return Ok(code),
+            Err(CodeError::NotListening) if attempts < MINT_ATTEMPTS => thread::sleep(delay),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn code_dashboard_url(dashboard_url: &tauri::Url, code: &str) -> tauri::Url {
+    let mut url = dashboard_url.clone();
+    url.set_query(None);
+    url.set_fragment(Some(&format!("code={code}")));
+    url
+}
+
+#[derive(Debug)]
+enum CodeError {
+    /// Nothing accepted the connection: the listener is not bound (yet).
+    NotListening,
+    Failed,
+}
+
+fn mint_one_time_code(dashboard_url: &tauri::Url, api_key: &str) -> Result<String, CodeError> {
+    // Keep the address chosen by build_dashboard_url: it names our listener,
+    // including IPv6 and non-default bind addresses. Never use proxies or redirects.
+    let mut endpoint = dashboard_url.clone();
+    endpoint.set_path("/api/0/auth/code");
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        // Windows takes about 2s to report a refused loopback connection. A listener
+        // on this machine accepts at once, so don't wait for that.
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|_| CodeError::Failed)?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .send()
+        .map_err(|e| {
+            if e.is_connect() {
+                CodeError::NotListening
+            } else {
+                CodeError::Failed
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(CodeError::Failed);
+    }
+    parse_minted_code(&response.text().map_err(|_| CodeError::Failed)?).ok_or(CodeError::Failed)
+}
+
+/// The code is opaque, but it goes into a URL fragment unescaped: accept only a plain
+/// token so a misbehaving server cannot smuggle extra fragment or path characters.
+fn parse_minted_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = value["code"].as_str()?;
+    (!code.is_empty() && code.len() <= 128 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| code.to_string())
+}
+
 fn open_dashboard(url: &str) {
     if let Err(e) = crate::host_env::open_detached(url) {
         warn!("Failed to open dashboard: {e}");
@@ -392,6 +508,295 @@ fn show_notification(title: &str, message: &str) {
         .show()
     {
         warn!("Failed to show notification: {e}");
+    }
+}
+
+#[cfg(test)]
+mod one_time_code_tests {
+    use super::{
+        code_dashboard_url, dashboard_target, mint_code_with_retry, mint_one_time_code,
+        parse_minted_code, CodeError, MINT_ATTEMPTS,
+    };
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// One-shot loopback server: answers a single request with `response`, and sends
+    /// the raw request text back through the channel.
+    fn serve_once(response: impl Into<String>) -> (u16, std::sync::mpsc::Receiver<String>) {
+        serve("127.0.0.1:0", [response.into()])
+    }
+
+    fn serve(
+        address: &str,
+        responses: impl IntoIterator<Item = impl Into<String>>,
+    ) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let responses: Vec<String> = responses.into_iter().map(Into::into).collect();
+        let listener = TcpListener::bind(address).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                tx.send(String::from_utf8(request).unwrap()).ok();
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn the_code_goes_in_the_fragment() {
+        assert_eq!(
+            code_dashboard_url(
+                &crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret")),
+                "abc123"
+            )
+            .as_str(),
+            "http://127.0.0.1:5600/#code=abc123"
+        );
+    }
+
+    #[test]
+    fn the_code_opens_the_host_the_dashboard_url_names() {
+        // The browser must be sent to a host it can reach, so a wildcard bind
+        // address becomes loopback. Spell out the hosts rather than comparing two
+        // URLs built from the same input: comparing origins would hold even if host
+        // selection itself regressed.
+        for (address, expected) in [
+            ("127.0.0.1", "http://127.0.0.1:5666/#code=abc123"),
+            ("127.0.0.2", "http://127.0.0.2:5666/#code=abc123"),
+            ("0.0.0.0", "http://127.0.0.1:5666/#code=abc123"),
+            ("::1", "http://[::1]:5666/#code=abc123"),
+            ("::", "http://[::1]:5666/#code=abc123"),
+            ("192.168.1.10", "http://192.168.1.10:5666/#code=abc123"),
+        ] {
+            let dashboard = crate::build_dashboard_url(address, 5666, Some("s3cret"));
+            let coded = code_dashboard_url(&dashboard, "abc123");
+            assert_eq!(coded.as_str(), expected, "{address}");
+            assert_eq!(coded.query(), None);
+        }
+    }
+
+    #[test]
+    fn the_mint_request_goes_to_the_host_the_dashboard_opens() {
+        // A wildcard bind address is neither what the browser opens nor where the
+        // code is minted: both follow the host build_dashboard_url picked.
+        let (port, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"abc123\"}",
+        );
+        let dashboard = crate::build_dashboard_url("0.0.0.0", port, Some("s3cret"));
+        let coded = dashboard_target(&dashboard, Some("s3cret"));
+        assert_eq!(
+            coded.as_str(),
+            format!("http://127.0.0.1:{port}/#code=abc123")
+        );
+        let request = request.recv().unwrap();
+        assert!(
+            request.contains(&format!("host: 127.0.0.1:{port}\r\n")),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_mint_waits_for_a_listener_that_is_not_bound_yet() {
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let code = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err(CodeError::NotListening)
+                } else {
+                    Ok("abc123".to_string())
+                }
+            },
+            Duration::ZERO,
+        )
+        .expect("the third attempt succeeds");
+        assert_eq!(code, "abc123");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_mint_that_was_answered_is_not_retried() {
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let result = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Err(CodeError::Failed)
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(CodeError::Failed)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_retry_budget_is_finite() {
+        let url = crate::build_dashboard_url("127.0.0.1", 5600, Some("s3cret"));
+        let calls = std::cell::Cell::new(0);
+        let result = mint_code_with_retry(
+            &url,
+            "s3cret",
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Err(CodeError::NotListening)
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Err(CodeError::NotListening)));
+        assert_eq!(calls.get(), MINT_ATTEMPTS);
+    }
+
+    /// A port nothing listens on. It is the local port of an open client connection,
+    /// so while the returned sockets live no parallel test can be given it.
+    fn closed_port() -> (u16, (TcpListener, TcpStream)) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client.local_addr().unwrap().port(), (listener, client))
+    }
+
+    #[test]
+    fn a_closed_port_reads_as_not_listening() {
+        // Must hold with the production deadlines, or the retry never runs.
+        let (port, _held) = closed_port();
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        let result = mint_one_time_code(&dashboard, "s3cret");
+        assert!(matches!(result, Err(CodeError::NotListening)), "{result:?}");
+    }
+
+    #[test]
+    fn a_closed_port_opens_without_the_key() {
+        let (port, _held) = closed_port();
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        assert_eq!(
+            dashboard_target(&dashboard, Some("s3cret")),
+            crate::build_dashboard_url("127.0.0.1", port, None)
+        );
+    }
+
+    #[test]
+    fn only_a_plain_token_is_accepted_as_a_code() {
+        assert_eq!(
+            parse_minted_code(r#"{"code":"abc123","expires_in_secs":30}"#).as_deref(),
+            Some("abc123")
+        );
+        for bad in [
+            r#"{"code":"a#b"}"#,
+            r#"{"code":"a/b"}"#,
+            r#"{"code":""}"#,
+            r#"{"nope":1}"#,
+            "not json",
+        ] {
+            assert_eq!(parse_minted_code(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_minted_code_replaces_the_key_in_the_address() {
+        let (port, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 38\r\n\r\n{\"code\":\"abc123\",\"expires_in_secs\":30}",
+        );
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        let url = dashboard_target(&dashboard, Some("s3cret"));
+        assert_eq!(
+            url.as_str(),
+            format!("http://127.0.0.1:{port}/#code=abc123")
+        );
+        let request = request.recv().unwrap();
+        assert!(request.starts_with("POST /api/0/auth/code "), "{request}");
+        assert!(
+            request.contains("authorization: Bearer s3cret"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn every_open_mints_a_fresh_code_at_the_configured_address() {
+        // Linux routes 127/8 to loopback; macOS requires an alias for 127.0.0.2.
+        // Exercise the non-default address where it is available without setup.
+        let address = if cfg!(target_os = "linux") {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let (port, requests) = serve(&format!("{address}:0"), vec![
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"first1\"}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"second\"}",
+        ]);
+        let dashboard = crate::build_dashboard_url(address, port, Some("s3cret"));
+        for code in ["first1", "second"] {
+            let target = dashboard_target(&dashboard, Some("s3cret"));
+            assert_eq!(target.origin(), dashboard.origin());
+            assert_eq!(target.query(), None);
+            assert_eq!(target.fragment(), Some(format!("code={code}").as_str()));
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(request.starts_with("POST /api/0/auth/code HTTP/1.1\r\n"));
+            assert!(
+                request.contains(&format!("host: {address}:{port}\r\n")),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_or_invalid_code_responses_open_without_the_key() {
+        for response in [
+            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let (port, requests) = serve_once(response);
+            let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+            assert_eq!(
+                dashboard_target(&dashboard, Some("s3cret")),
+                crate::build_dashboard_url("127.0.0.1", port, None)
+            );
+            requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    #[test]
+    fn redirects_are_not_followed_and_open_without_the_key() {
+        let (target_port, target_requests) = serve_once(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 17\r\n\r\n{\"code\":\"leaked\"}",
+        );
+        let (port, requests) = serve_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/api/0/auth/code\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let dashboard = crate::build_dashboard_url("127.0.0.1", port, Some("s3cret"));
+        assert_eq!(
+            dashboard_target(&dashboard, Some("s3cret")),
+            crate::build_dashboard_url("127.0.0.1", port, None)
+        );
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(target_requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn without_a_key_the_plain_url_is_used() {
+        let plain = crate::build_dashboard_url("127.0.0.1", 1, None);
+        assert_eq!(dashboard_target(&plain, None), plain);
     }
 }
 
