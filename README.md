@@ -20,7 +20,7 @@ aw-tauri bundles everything needed to run ActivityWatch into a single applicatio
 - **Module manager** — Discovers, starts, stops, and monitors watcher processes (aw-watcher-afk, aw-watcher-window, etc.)
 - **System tray** — Tray icon with menu to open the dashboard, toggle modules, and access config/log folders
 - **WebView dashboard** — Opens the aw-webui dashboard in a native window
-- **Crash recovery** — Exponential backoff restart for crashed modules (up to 3 retries)
+- **Crash recovery** — Exponential backoff restart for crashed modules (3 retries, then one every 10 minutes)
 - **Single instance** — Only one aw-tauri process runs at a time via lockfile detection
 - **Autostart** — OS-native autostart registration (macOS AppleScript, Linux XDG, Windows registry), toggleable from the tray menu
 - **Cross-platform** — Builds for Linux (deb, rpm, AppImage), macOS (.app), and Windows (MSI) including ARM64
@@ -229,7 +229,7 @@ aw-tauri/
 **`manager.rs`** — Process manager for ActivityWatch modules:
 - **Discovery**: Scans `PATH` + configured `discovery_paths` for executables matching `aw-*` prefix. On Unix, checks execute permission; on Windows, looks for `.exe` files. Excludes known non-module binaries (aw-tauri, aw-client, aw-server, etc.)
 - **Lifecycle**: Starts modules as child processes, tracks PIDs, handles start/stop from tray menu
-- **Crash recovery**: On non-zero exit, restarts with exponential backoff (2s, 4s, 8s). After 3 consecutive crashes, stops and notifies the user
+- **Crash recovery**: On non-zero exit, restarts with exponential backoff (2s, 4s, 8s). After 3 restarts without a stable minute, notifies the user and tries again every 10 minutes, until the module runs or is switched off
 - **Parent monitoring** (Unix): Creates a pipe so child processes are terminated if the parent dies
 - **Job objects** (Windows): Assigns children to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 - **aw-notify special handling**: Runs with `--output-only` flag, parses JSON notification output, and uses Tauri's notification API to display them natively
